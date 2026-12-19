@@ -538,6 +538,7 @@ const confirmShortcutCheck = (() => {
     on(ch, fn) {
       ipcHandlers.set(ch, fn);
     },
+    handle() {},
   };
 
   const mockElectron = {
@@ -566,6 +567,8 @@ const confirmShortcutCheck = (() => {
     },
     desktopCapturer: { getSources: async () => [] },
     shell: { showItemInFolder() {} },
+    safeStorage: { isEncryptionAvailable: () => false },
+    session: { defaultSession: { setPermissionRequestHandler() {} } },
   };
 
   const mockWin32 = {
@@ -1148,7 +1151,7 @@ const screenRecorderCheck = (() => {
     Tray: function () {},
     Menu: { buildFromTemplate: () => ({}) },
     globalShortcut: { register: () => true, unregister() {}, unregisterAll() {}, isRegistered: () => false },
-    ipcMain: { on: (ch, fn) => ipcHandlers.set(ch, fn) },
+    ipcMain: { on: (ch, fn) => ipcHandlers.set(ch, fn), handle() {} },
     screen: {
       getAllDisplays: () => [{ id: 1, bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1032 }, scaleFactor: 1 }],
       getPrimaryDisplay: () => ({ id: 1, bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1032 }, scaleFactor: 1 }),
@@ -1163,6 +1166,8 @@ const screenRecorderCheck = (() => {
         revealedFiles.push(p);
       },
     },
+    safeStorage: { isEncryptionAvailable: () => false },
+    session: { defaultSession: { setPermissionRequestHandler() {} } },
   };
 
   const recMainSrc =
@@ -1561,7 +1566,7 @@ const dualWasapiAudioCheck = (() => {
     Tray: function () {},
     Menu: { buildFromTemplate: () => ({}) },
     globalShortcut: { register: () => true, unregister() {}, unregisterAll() {}, isRegistered: () => false },
-    ipcMain: { on: (ch, fn) => ipcHandlers.set(ch, fn) },
+    ipcMain: { on: (ch, fn) => ipcHandlers.set(ch, fn), handle() {} },
     screen: {
       getAllDisplays: () => [{ id: 1, bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1032 }, scaleFactor: 1 }],
       getPrimaryDisplay: () => ({ id: 1, bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1032 }, scaleFactor: 1 }),
@@ -1572,6 +1577,8 @@ const dualWasapiAudioCheck = (() => {
     },
     desktopCapturer: { getSources: async () => [] },
     shell: { showItemInFolder() {} },
+    safeStorage: { isEncryptionAvailable: () => false },
+    session: { defaultSession: { setPermissionRequestHandler() {} } },
   };
 
   const vmSrc =

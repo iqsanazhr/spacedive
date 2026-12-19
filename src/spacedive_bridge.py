@@ -93,7 +93,14 @@ from freefall.server import OWNER_APP_ROLE, OWNER_BRAIN_ROLE, socket_path
 from freefall.server.dispatch import crop_png
 from freefall.types import DisplayGeometry, Frame
 
+try:
+    from freefall.live.base import resample_pcm16 as _ff_resample_pcm16
+except ImportError:
+    _ff_resample_pcm16 = None
+
 HEADER = struct.Struct(">BdI")
+DEFAULT_LIVE_PROVIDER = "gemini-live:gemini-4-live"
+_OBSOLETE_LIVE_PROVIDERS = frozenset({"gemini-live:gemini-live-1", "gemini:gemini-live-1"})
 DEFAULT_PORT = int(os.environ.get("SPACEDIVE_PORT", "8765"))
 VALID_MODES = ("dry-run", "background", "drive", "guide")
 DRIVE_GLIDE_VERBS = ("move", "click", "double", "scroll", "drag")
@@ -141,13 +148,45 @@ _DANGEROUS_OPEN_EXTS = frozenset(
 )
 
 _VOICE_APP_MENTION_RE = re.compile(
-    r"\b(?:di|buka|ke|pada|in|on|open|inside)\s+(?:aplikasi\s+|jendela\s+)?([A-Za-z0-9][A-Za-z0-9 .+-]{1,32})$",
+    r"\b(?:di|buka|ke|pada|in|on|open|inside)\s+(?:aplikasi\s+|jendela\s+)?"
+    r"([A-Za-z0-9][A-Za-z0-9 .+-]{0,31}?)"
+    r"(?=\s+(?:dan|lalu|terus|kemudian|buat|untuk|cari|ketik|klik|and|then|to|with|search|type|click)\b|[,.;:?!]|$)",
     re.I,
 )
 _DEICTIC_ASK_RE = re.compile(
     r"\b(this|that|here|these|those|selected|highlighted|ini|itu|di\s+sini|situ|terpilih|yang\s+dipilih)\b",
     re.I,
 )
+
+
+def _bridge_resample_pcm16(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
+    """Linear resample mono PCM16LE from `src_rate` to `dst_rate`."""
+    if not pcm or src_rate <= 0 or dst_rate <= 0 or src_rate == dst_rate:
+        return pcm
+    if _ff_resample_pcm16 is not None:
+        return _ff_resample_pcm16(pcm, src_rate, dst_rate)
+    import array
+
+    even_len = (len(pcm) // 2) * 2
+    if even_len <= 0:
+        return b""
+    a = array.array("h")
+    a.frombytes(pcm[:even_len])
+    n = len(a)
+    if n == 0:
+        return b""
+    m = max(1, int(n * dst_rate / src_rate))
+    out = array.array("h", [0] * m)
+    ratio = src_rate / dst_rate
+    for i in range(m):
+        x = i * ratio
+        j = int(x)
+        f = x - j
+        s0 = a[j] if j < n else a[-1]
+        s1 = a[j + 1] if j + 1 < n else s0
+        v = int(s0 + (s1 - s0) * f)
+        out[i] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
+    return out.tobytes()
 
 
 class _UipiBlockedError(OSError):
@@ -2994,6 +3033,9 @@ class SpacediveSessionBridge:
         self._prev_sent_thumb: Image.Image | None = None
         self._speech_onset_pointer: tuple[float, float, float] | None = None
         self._last_voice_prewarm_t: float = 0.0
+        self._voice_partial_task: asyncio.Task[None] | None = None
+        self._audio_seq: int = 0
+        self._live_audio_rate: int = 24000
         self._speculative_ax_cache: tuple[float, int, dict[str, Any]] | None = None
         self._speculative_window_cache: tuple[float, str, dict[str, Any]] | None = None
         self._active_temporal_echo: dict[str, Any] | None = None
@@ -3470,7 +3512,7 @@ class SpacediveSessionBridge:
         cached = self._speculative_ax_cache
         if cached is not None:
             c_t, c_hwnd, c_resp = cached
-            if (time.monotonic() - c_t) <= 1.5 and int(c_hwnd) == int(target_hwnd) and isinstance(c_resp, dict):
+            if (time.monotonic() - c_t) <= 4.5 and int(c_hwnd) == int(target_hwnd) and isinstance(c_resp, dict):
                 self._speculative_ax_cache = None
                 return c_resp
         req_kwargs: dict[str, Any] = {"hwnd": int(target_hwnd)} if target_hwnd > 0 else {}
@@ -3691,7 +3733,7 @@ class SpacediveSessionBridge:
         """Resolve an existing window HWND without bringing it to foreground (`find_window` + Win32 fallback)."""
         q_low = app_name.strip().lower()
         spec = self._speculative_window_cache
-        if spec is not None and (time.monotonic() - spec[0]) <= 2.5 and spec[1] == q_low:
+        if spec is not None and (time.monotonic() - spec[0]) <= 4.5 and spec[1] == q_low:
             s_resp = spec[2]
             if isinstance(s_resp, dict) and s_resp.get("ok") is True and int(s_resp.get("hwnd") or 0) > 0:
                 hwnd = int(s_resp["hwnd"])
@@ -6627,14 +6669,15 @@ class SpacediveSessionBridge:
         m_app = _VOICE_APP_MENTION_RE.search(clean)
         if m_app:
             app_mention = m_app.group(1).strip()
-            mapped_app = spacedive_win_patch._ID_OPEN_APP_ALIASES.get(app_mention.lower(), app_mention)
-            f_resp = await self.uia.request("find_window", timeout=0.75, lock_timeout=0.25, text=mapped_app)
-            if isinstance(f_resp, dict) and f_resp.get("ok") is True and int(f_resp.get("hwnd") or 0) > 0:
-                self._speculative_window_cache = (time.monotonic(), mapped_app.lower(), f_resp)
-                if self.mode == "background":
-                    pre_hwnd = int(f_resp["hwnd"])
+            if len(app_mention) >= 2:
+                mapped_app = spacedive_win_patch._ID_OPEN_APP_ALIASES.get(app_mention.lower(), app_mention)
+                f_resp = await self.uia.request("find_window", timeout=0.75, lock_timeout=0.25, text=mapped_app)
+                if isinstance(f_resp, dict) and f_resp.get("ok") is True and int(f_resp.get("hwnd") or 0) > 0:
+                    self._speculative_window_cache = (time.monotonic(), mapped_app.lower(), f_resp)
+                    if self.mode == "background":
+                        pre_hwnd = int(f_resp["hwnd"])
 
-        # 2. Pre-warm `ax_query` into `1.5s` cache so end-of-speech turn-start takes <1ms!
+        # 2. Pre-warm `ax_query` into `4.5s` cache so end-of-speech turn-start takes <1ms!
         ax_kwargs: dict[str, Any] = {"hwnd": pre_hwnd} if pre_hwnd > 0 else {}
         ax_resp = await self.uia.request("ax_query", timeout=1.1, lock_timeout=0.30, **ax_kwargs)
         if isinstance(ax_resp, dict) and ax_resp.get("ok") is True:
@@ -6710,6 +6753,16 @@ class SpacediveSessionBridge:
                     try:
                         async for raw in ws:
                             if isinstance(raw, bytes):
+                                if len(raw) > HEADER.size:
+                                    b_kind, _b_ts, _b_seq = HEADER.unpack_from(raw)
+                                    if b_kind == 3:
+                                        pcm_payload = raw[HEADER.size :]
+                                        if pcm_payload:
+                                            emit_ui(
+                                                "live_audio_out",
+                                                pcmB64=base64.b64encode(pcm_payload).decode("ascii"),
+                                                rate=24000,
+                                            )
                                 continue
                             ev = json.loads(raw)
                             kind = ev.get("type", "")
@@ -6804,28 +6857,63 @@ class SpacediveSessionBridge:
                                 )
                             elif kind == "live.state":
                                 self.live_active = bool(d.get("on"))
+                                prov_name = str(d.get("provider") or "")
+                                err_msg = str(d.get("error") or "").strip()
+                                raw_rate = d.get("audio_rate")
+                                if isinstance(raw_rate, (int, float)) and int(raw_rate) > 0:
+                                    self._live_audio_rate = int(raw_rate)
                                 if self.live_active:
                                     self.wake_capture(30.0)
+                                    live_state_str = "connected"
+                                elif err_msg:
+                                    live_state_str = "error"
+                                else:
+                                    live_state_str = "stopped"
                                 emit_ui(
                                     "live_state",
                                     on=self.live_active,
-                                    provider=d.get("provider"),
+                                    state=live_state_str,
+                                    provider=prov_name,
+                                    detail=prov_name if self.live_active else "",
                                     fps=d.get("fps"),
-                                    error=d.get("error", ""),
+                                    audio_rate=self._live_audio_rate,
+                                    error=err_msg,
                                 )
                             elif kind == "live.transcript":
+                                raw_role = str(d.get("role", "agent") or "agent")
+                                who_val = "user" if raw_role == "user" else "assistant"
+                                is_final = bool(d.get("final"))
                                 emit_ui(
                                     "live_transcript",
-                                    role=d.get("role", "agent"),
-                                    text=d.get("text", ""),
-                                    final=bool(d.get("final")),
+                                    who=who_val,
+                                    role=raw_role,
+                                    text=str(d.get("text", "") or ""),
+                                    final=is_final,
                                 )
+                                if who_val == "assistant" and is_final:
+                                    emit_ui(
+                                        "live_activity",
+                                        kind="turn_complete",
+                                        who="agent",
+                                        active=False,
+                                        interrupted=False,
+                                    )
                             elif kind == "live.activity":
+                                who_act = str(d.get("who", "agent") or "agent")
+                                is_act = bool(d.get("active"))
+                                is_int = bool(d.get("interrupted"))
+                                if is_int:
+                                    act_kind = "interrupted"
+                                elif who_act == "user":
+                                    act_kind = "listening" if is_act else "turn_complete"
+                                else:
+                                    act_kind = "speaking" if is_act else "turn_complete"
                                 emit_ui(
                                     "live_activity",
-                                    who=d.get("who", "agent"),
-                                    active=bool(d.get("active")),
-                                    interrupted=bool(d.get("interrupted")),
+                                    kind=act_kind,
+                                    who=who_act,
+                                    active=is_act,
+                                    interrupted=is_int,
                                 )
                             elif kind == "ink.draw":
                                 frame = self.ring.newest()
@@ -6866,6 +6954,9 @@ class SpacediveSessionBridge:
                         pump_task.cancel()
                         state_task.cancel()
                         self._pending_confirm_id = ""
+                        if self.live_active:
+                            self.live_active = False
+                            emit_ui("live_state", on=False, state="error", detail="", error="Bridge disconnected")
                         self.ws = None
             except asyncio.CancelledError:
                 raise
@@ -6906,10 +6997,20 @@ class SpacediveSessionBridge:
                 elif op == "voice_partial":
                     partial_txt = str(cmd.get("text", "")).strip()
                     if partial_txt:
-                        asyncio.create_task(self._handle_voice_partial(partial_txt))
+                        prev_task = self._voice_partial_task
+                        if prev_task is not None and not prev_task.done():
+                            prev_task.cancel()
+                        self._voice_partial_task = asyncio.create_task(self._handle_voice_partial(partial_txt))
                 elif op == "ask":
                     text = str(cmd.get("text", "")).strip()
-                    if text and self.ws is not None:
+                    prev_partial = self._voice_partial_task
+                    if prev_partial is not None:
+                        if not prev_partial.done():
+                            prev_partial.cancel()
+                        self._voice_partial_task = None
+                    if text and self.ws is None:
+                        emit_ui("error", code="bridge", message="Bridge disconnected")
+                    elif text and self.ws is not None:
                         self.wake_capture(14.0)
                         is_spoken = cmd.get("spoken") is True
                         now_m = time.monotonic()
@@ -6974,17 +7075,54 @@ class SpacediveSessionBridge:
                         self.wake_capture(12.0)
                         await self.send_ws("input.text.append", text=rname, routine_only=True)
                 elif op == "live_start":
-                    if self.ws is not None:
+                    if self.ws is None:
+                        self.live_active = False
+                        emit_ui("live_state", on=False, state="error", detail="", error="Bridge disconnected")
+                    else:
                         self.wake_capture(30.0)
                         prov = cmd.get("provider")
-                        payload_live: dict[str, Any] = {"speak": bool(cmd.get("speak", False))}
-                        if isinstance(prov, str) and prov.strip():
-                            payload_live["provider"] = prov.strip()
+                        chosen_prov = prov.strip() if isinstance(prov, str) and prov.strip() else ""
+                        if not chosen_prov:
+                            env_prov = os.environ.get("SPACEDIVE_LIVE_PROVIDER", "").strip()
+                            cfg_prov = str(getattr(self.cfg, "live_provider", "") or "").strip()
+                            if env_prov:
+                                chosen_prov = env_prov
+                            elif not cfg_prov or cfg_prov in _OBSOLETE_LIVE_PROVIDERS:
+                                chosen_prov = DEFAULT_LIVE_PROVIDER
+                        payload_live: dict[str, Any] = {"speak": bool(cmd.get("speak", True))}
+                        if chosen_prov:
+                            payload_live["provider"] = chosen_prov
+                        self._audio_seq = 0
                         await self.send_ws("live.start", **payload_live)
                 elif op == "live_stop":
                     self.live_active = False
                     if self.ws is not None:
                         await self.send_ws("live.stop")
+                elif op == "live_audio":
+                    if self.ws is not None and self.live_active:
+                        pcm_b64 = cmd.get("pcm_b64") or cmd.get("pcmB64") or ""
+                        if isinstance(pcm_b64, str) and pcm_b64:
+                            try:
+                                pcm_bytes = base64.b64decode(pcm_b64)
+                            except Exception:
+                                pcm_bytes = b""
+                            if len(pcm_bytes) >= 2:
+                                if len(pcm_bytes) % 2:
+                                    pcm_bytes = pcm_bytes[:-1]
+                                try:
+                                    in_rate = int(cmd.get("rate") or 16000)
+                                except (TypeError, ValueError):
+                                    in_rate = 16000
+                                if in_rate <= 0:
+                                    in_rate = 16000
+                                target_rate = self._live_audio_rate or 24000
+                                if in_rate != target_rate:
+                                    pcm_bytes = _bridge_resample_pcm16(pcm_bytes, in_rate, target_rate)
+                                if pcm_bytes:
+                                    self._audio_seq = (self._audio_seq + 1) & 0xFFFFFFFF
+                                    ts = max(0.0, float(self.clock.now()))
+                                    with suppress(Exception):
+                                        await self.ws.send(HEADER.pack(2, ts, self._audio_seq) + pcm_bytes)
                 elif op == "memory_set":
                     mem_txt = str(cmd.get("text", ""))[:2000]
                     self.session_memory_text = mem_txt

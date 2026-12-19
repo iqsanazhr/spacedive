@@ -640,6 +640,49 @@ namespace Spacedive
             }
         }
 
+        internal static bool IsAntigravityProcessName(string exeName)
+        {
+            if (string.IsNullOrEmpty(exeName)) return false;
+            string low = exeName.Trim().ToLowerInvariant();
+            return low.Contains("antigravity") || low.StartsWith("agy-desktop");
+        }
+
+        internal static bool IsVoiceHostProcessName(string exeName)
+        {
+            if (string.IsNullOrEmpty(exeName)) return false;
+            string low = exeName.Trim().ToLowerInvariant();
+            if (IsAntigravityProcessName(low)) return true;
+            return low == "hermes" || low == "hermes-desktop";
+        }
+
+        private static bool IsAntigravityHwnd(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero) return false;
+            uint pid;
+            NativeWin32.GetWindowThreadProcessId(hWnd, out pid);
+            if (pid == 0) return false;
+            IntPtr hProc = NativeWin32.OpenProcess(NativeWin32.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (hProc != IntPtr.Zero)
+            {
+                try
+                {
+                    var sb = new StringBuilder(512);
+                    uint sz = (uint)sb.Capacity;
+                    if (NativeWin32.QueryFullProcessImageNameW(hProc, 0, sb, ref sz) && sz > 0)
+                    {
+                        string exeName = Path.GetFileNameWithoutExtension(sb.ToString()).ToLowerInvariant();
+                        return IsAntigravityProcessName(exeName);
+                    }
+                }
+                catch { }
+                finally
+                {
+                    NativeWin32.CloseHandle(hProc);
+                }
+            }
+            return false;
+        }
+
         private static bool CheckIsAlicePidUncached(uint pid)
         {
             if (pid == 0) return false;
@@ -653,7 +696,7 @@ namespace Spacedive
                     if (NativeWin32.QueryFullProcessImageNameW(hProc, 0, sb, ref sz) && sz > 0)
                     {
                         string exeName = Path.GetFileNameWithoutExtension(sb.ToString()).ToLowerInvariant();
-                        return exeName.Contains("antigravity") || exeName.StartsWith("agy-desktop");
+                        return IsVoiceHostProcessName(exeName);
                     }
                 }
                 catch { }
@@ -668,7 +711,7 @@ namespace Spacedive
                 using (Process p = Process.GetProcessById((int)pid))
                 {
                     string pn = (p.ProcessName ?? "").ToLowerInvariant();
-                    return pn.Contains("antigravity") || pn.StartsWith("agy-desktop");
+                    return IsVoiceHostProcessName(pn);
                 }
             }
             catch
@@ -1356,7 +1399,9 @@ namespace Spacedive
             {
                 Condition directVoiceCond = new OrCondition(
                     new PropertyCondition(AutomationElement.NameProperty, "Voice mode"),
-                    new PropertyCondition(AutomationElement.NameProperty, "Voice Mode")
+                    new PropertyCondition(AutomationElement.NameProperty, "Voice Mode"),
+                    new PropertyCondition(AutomationElement.NameProperty, "Voice chat"),
+                    new PropertyCondition(AutomationElement.NameProperty, "Voice Chat")
                 );
 
                 AutomationElement voiceEl;
@@ -1370,7 +1415,7 @@ namespace Spacedive
                 if (!allowCallbarButtonFallback)
                     return null;
 
-                // Fallback: locate via active callbar mic mute/unmute or voice hang-up buttons
+                // Fallback: locate via active callbar mic mute/unmute or voice hang-up buttons (Antigravity + Hermes Desktop)
                 Condition callbarBtnCond = new AndCondition(
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
                     new OrCondition(
@@ -1379,7 +1424,10 @@ namespace Spacedive
                         new PropertyCondition(AutomationElement.NameProperty, "Mute microphone"),
                         new PropertyCondition(AutomationElement.NameProperty, "Unmute microphone"),
                         new PropertyCondition(AutomationElement.NameProperty, "End voice mode"),
-                        new PropertyCondition(AutomationElement.NameProperty, "Leave voice mode")
+                        new PropertyCondition(AutomationElement.NameProperty, "Leave voice mode"),
+                        new PropertyCondition(AutomationElement.NameProperty, "End voice chat"),
+                        new PropertyCondition(AutomationElement.NameProperty, "Stop voice chat"),
+                        new PropertyCondition(AutomationElement.NameProperty, "Stop dictation")
                     )
                 );
 
@@ -1493,6 +1541,9 @@ namespace Spacedive
             public static bool TryParkMinimizedWindow(IntPtr agyHwnd, bool wasMaximizedHint)
             {
                 if (agyHwnd == IntPtr.Zero || !NativeWin32.IsWindow(agyHwnd) || !NativeWin32.IsIconic(agyHwnd))
+                    return false;
+                // Only park Antigravity windows; never alter Hermes Desktop minimize behavior
+                if (!IsAntigravityHwnd(agyHwnd))
                     return false;
 
                 // Allow Windows 11 minimize transition to finish shifting foreground focus away first
@@ -1676,6 +1727,52 @@ namespace Spacedive
             private static readonly Regex TextFieldRx = new Regex(
                 @"""text""\s*:\s*""((?:[^""\\]|\\.)*)""",
                 RegexOptions.Compiled);
+            private static readonly Regex HermesActiveRx = new Regex(
+                @"""active""\s*:\s*(true|false)",
+                RegexOptions.Compiled | RegexOptions.IgnoreCase);
+            private static readonly Regex HermesWhoRx = new Regex(
+                @"""who""\s*:\s*""(you|alice|user|hermes|assistant)""",
+                RegexOptions.Compiled | RegexOptions.IgnoreCase);
+            private static readonly Regex HermesPrevUserRx = new Regex(
+                @"""prevUser""\s*:\s*""((?:[^""\\]|\\.)*)""",
+                RegexOptions.Compiled);
+
+            private static readonly string HermesVoiceStatePath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                ".spacedive", "hermes-voice.json");
+            private static DateTime _lastHermesReadUtc = DateTime.MinValue;
+            private static long _lastHermesReadLen = -1;
+            private static bool _hermesHasOpen = false;
+            private static string _hermesWho = "alice";
+            private static string _hermesText = "";
+            private static string _hermesPrevUser = "";
+            private static DateTime _hermesSourceUtc = DateTime.MinValue;
+
+            public static bool ParseHermesVoiceJson(string json, out bool active, out string who, out string text, out string prevUser)
+            {
+                active = false;
+                who = "alice";
+                text = "";
+                prevUser = "";
+                if (string.IsNullOrWhiteSpace(json)) return false;
+                Match aMatch = HermesActiveRx.Match(json);
+                if (!aMatch.Success || !aMatch.Groups[1].Value.Equals("true", StringComparison.OrdinalIgnoreCase))
+                    return false;
+                active = true;
+                Match wMatch = HermesWhoRx.Match(json);
+                if (wMatch.Success)
+                {
+                    string rw = wMatch.Groups[1].Value.ToLowerInvariant();
+                    who = (rw == "you" || rw == "user") ? "you" : "alice";
+                }
+                Match tMatch = TextFieldRx.Match(json);
+                if (tMatch.Success)
+                    text = UnescapeJsonString(tMatch.Groups[1].Value);
+                Match pMatch = HermesPrevUserRx.Match(json);
+                if (pMatch.Success)
+                    prevUser = UnescapeJsonString(pMatch.Groups[1].Value);
+                return !string.IsNullOrWhiteSpace(text);
+            }
 
             private static string UnescapeJsonString(string s)
             {
@@ -1984,6 +2081,45 @@ namespace Spacedive
                         }
                     }
 
+                    // Check optional Hermes direct voice bridge (~/.spacedive/hermes-voice.json) alongside AGY voice_chats/*.json
+                    try
+                    {
+                        if (File.Exists(HermesVoiceStatePath))
+                        {
+                            FileInfo hfi = new FileInfo(HermesVoiceStatePath);
+                            if (hfi.Length > 0 && (hfi.LastWriteTimeUtc != _lastHermesReadUtc || hfi.Length != _lastHermesReadLen))
+                            {
+                                string hRaw = ReadTailUtf8(HermesVoiceStatePath, hfi.Length, 16384);
+                                bool hAct;
+                                string hWho, hText, hPrev;
+                                ParseHermesVoiceJson(hRaw, out hAct, out hWho, out hText, out hPrev);
+                                _hermesHasOpen = hAct;
+                                _hermesWho = hWho;
+                                _hermesText = hAct ? hText : "";
+                                _hermesPrevUser = hAct ? hPrev : "";
+                                _hermesSourceUtc = hAct ? hfi.LastWriteTimeUtc : DateTime.MinValue;
+                                _lastHermesReadUtc = hfi.LastWriteTimeUtc;
+                                _lastHermesReadLen = hfi.Length;
+                            }
+                        }
+                        else
+                        {
+                            _hermesHasOpen = false;
+                            _hermesText = "";
+                            _hermesPrevUser = "";
+                            _hermesSourceUtc = DateTime.MinValue;
+                        }
+                    }
+                    catch { }
+
+                    bool hermesAlive = IsUnclosedSessionAlive(
+                        _hermesHasOpen,
+                        _hermesSourceUtc,
+                        now,
+                        foundVoiceMode,
+                        aliceCaptureActive,
+                        aliceRenderActive);
+
                     // Stale unclosed voice_chats/*.json expiry guard: if age > 8.0s with zero UIA callbar and zero CoreAudio session, treat as inactive!
                     bool sessionAlive = IsUnclosedSessionAlive(
                         _cachedHasOpenSession,
@@ -1992,6 +2128,17 @@ namespace Spacedive
                         foundVoiceMode,
                         aliceCaptureActive,
                         aliceRenderActive);
+
+                    if (hermesAlive && (!sessionAlive || _hermesSourceUtc >= _cachedSourceUtc))
+                    {
+                        hasOpenSession = true;
+                        who = _hermesWho;
+                        text = _hermesText;
+                        prevUser = _hermesPrevUser;
+                        writeUtc = _hermesSourceUtc;
+                        return !string.IsNullOrWhiteSpace(text);
+                    }
+
                     hasOpenSession = sessionAlive;
                     who = _cachedWho;
                     text = sessionAlive ? _cachedText : "";
@@ -2063,7 +2210,9 @@ namespace Spacedive
                     if (nm.IndexOf("End", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         nm.IndexOf("Hang up", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         nm.IndexOf("Disconnect", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        nm.IndexOf("Leave voice", StringComparison.OrdinalIgnoreCase) >= 0)
+                        nm.IndexOf("Leave voice", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        nm.IndexOf("Stop dictation", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        nm.IndexOf("Stop voice", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
                         passedEndButton = true;
                     }
@@ -2079,6 +2228,7 @@ namespace Spacedive
                         isSpeakerLabel = true;
                     }
                     else if (hTrim.Equals("Antigravity", StringComparison.OrdinalIgnoreCase) ||
+                             hTrim.Equals("Hermes", StringComparison.OrdinalIgnoreCase) ||
                              hTrim.Equals("Alice", StringComparison.OrdinalIgnoreCase) ||
                              hTrim.Equals("Assistant", StringComparison.OrdinalIgnoreCase) ||
                              hTrim.Equals("Gemini", StringComparison.OrdinalIgnoreCase))
@@ -2778,6 +2928,23 @@ namespace Spacedive
                     !VoiceTextAssembler.IsThinkingStatusToken("Halo Alice") &&
                     VoiceTextAssembler.AssembleParagraphTokens(new string[] { "Thinking...", "Halo", " ", "dunia" }) == "Halo dunia";
 
+                bool hermesHostOk =
+                    IsVoiceHostProcessName("Antigravity") &&
+                    IsVoiceHostProcessName("agy-desktop") &&
+                    IsVoiceHostProcessName("Hermes") &&
+                    IsVoiceHostProcessName("hermes-desktop") &&
+                    !IsVoiceHostProcessName("chrome") &&
+                    IsAntigravityProcessName("Antigravity") &&
+                    !IsAntigravityProcessName("Hermes");
+                bool hAct;
+                string hWho, hText, hPrev;
+                bool hermesJsonOk =
+                    TranscriptFallback.ParseHermesVoiceJson(
+                        "{\"active\":true,\"who\":\"alice\",\"text\":\"Halo dari Hermes!\",\"prevUser\":\"Buka Spotify\"}",
+                        out hAct, out hWho, out hText, out hPrev) &&
+                    hAct && hWho == "alice" && hText == "Halo dari Hermes!" && hPrev == "Buka Spotify" &&
+                    !TranscriptFallback.ParseHermesVoiceJson("{\"active\":false,\"who\":\"alice\",\"text\":\"Selesai\"}", out hAct, out hWho, out hText, out hPrev);
+
                 Console.WriteLine(
                     "SELFTEST WASAPI=" + wasapiOk +
                     " CAPTURE_SESSION_GUARD=" + captureSessionEnumOk +
@@ -2787,8 +2954,9 @@ namespace Spacedive
                     " SPAN_ASSEMBLY=" + textOk +
                     " THINKING_GUARD=" + thinkingGuardOk +
                     " VOICE_CHAT_GUARD=" + voiceChatGuardOk +
+                    " HERMES_VOICE=" + (hermesHostOk && hermesJsonOk) +
                     " GEMINI_KEY=" + geminiKeyOk);
-                return (wasapiOk && captureSessionEnumOk && uiaOk && mtaOk && zeroAllocFloatOk && textOk && thinkingGuardOk && voiceChatGuardOk) ? 0 : 1;
+                return (wasapiOk && captureSessionEnumOk && uiaOk && mtaOk && zeroAllocFloatOk && textOk && thinkingGuardOk && voiceChatGuardOk && hermesHostOk && hermesJsonOk) ? 0 : 1;
             }
 
             ThreadPool.QueueUserWorkItem(_ => SmartBackgroundParker.RecoverOrphanedAliceWindows());

@@ -202,6 +202,10 @@ _ORIG_GRID_TO_FRAME = _commands_mod.grid_to_frame
 _ORIG_FORMAT_COMMAND = _commands_mod.format_command
 _ORIG_MODEL_SPACE = _commands_mod.model_space
 _ORIG_COORDINATE_SPACE = _commands_mod.coordinate_space
+_ORIG_MATCH_AX = _resolve_mod.match_ax
+_ORIG_RESOLVER_FIND = _resolve_mod.Resolver.find
+_ORIG_LIVE_AGENT_TOOL_ACT: Any = None
+_ORIG_LIVE_AGENT_TOOL_FIND: Any = None
 _ORIG_LOCAL_RISKY_PATTERN = _local_decide_mod.RISKY.pattern
 _ORIG_GET_PROVIDER: Any = None
 _ORIG_KEY_VENDOR: Any = getattr(_cli_mod, "_key_vendor", None)
@@ -2181,6 +2185,10 @@ _ID_MULTIWORD_SUBS = (
     (re.compile(r"\bnomor\s+satu\b", re.I), "pertama"),
     (re.compile(r"\bnomor\s+dua\b", re.I), "kedua"),
     (re.compile(r"\bnomor\s+tiga\b", re.I), "ketiga"),
+    (re.compile(r"\btombol\b", re.I), "button"),
+    (re.compile(r"\bikon\b", re.I), "icon"),
+    (re.compile(r"\bputar\b", re.I), "play"),
+    (re.compile(r"\bjeda\b", re.I), "pause"),
 )
 
 _ID_COMPOUND_GUARD = re.compile(
@@ -2221,6 +2229,8 @@ def _extend_resolve_indonesian() -> None:
     _resolve_mod.ROLE_WORDS.update(
         {
             "tombol": _resolve_mod.BUTTON_ROLES,
+            "ikon": _resolve_mod.BUTTON_ROLES,
+            "icon": _resolve_mod.BUTTON_ROLES,
             "kolom": _resolve_mod.TEXT_ROLES,
             "kotak": _resolve_mod.TEXT_ROLES,
             "inputan": _resolve_mod.TEXT_ROLES,
@@ -2244,8 +2254,8 @@ def _extend_resolve_indonesian() -> None:
             "bagian",
             "klik",
             "tekan",
+            "pencet",
             "pilih",
-            "putar",
             "mainkan",
             "tolong",
             "coba",
@@ -2257,6 +2267,15 @@ def _extend_resolve_indonesian() -> None:
         return " ".join(str(c.get(k) or "") for k in ("title", "label", "placeholder", "help", "id", "value", "ancestor"))
 
     _resolve_mod.candidate_text = _win_candidate_text
+
+
+def _patched_match_ax(target: str, candidates: list[dict[str, Any]], threshold: float = 0.5) -> tuple[dict[str, Any], float] | None:
+    """Bilingual Indonesian+English `match_ax` normalizing `tombol`/`ikon`/`putar`/`jeda` before lexical scoring."""
+    norm_target = _normalize_id_target_phrase(str(target or ""))
+    res = _ORIG_MATCH_AX(norm_target, candidates, threshold=threshold)
+    if res is not None or norm_target == target:
+        return res
+    return _ORIG_MATCH_AX(target, candidates, threshold=threshold)
 
 
 def _normalize_id_target_phrase(text: str) -> str:
@@ -2623,6 +2642,38 @@ def match_instant_calculator_command(text: str) -> _instant_mod.Intent | None:
     return None
 
 
+_VOICE_LAUNCH_APP_SHORTCUTS: dict[str, str] = {
+    "spotify": "Spotify",
+    "chrome": "Google Chrome",
+    "google chrome": "Google Chrome",
+    "edge": "Microsoft Edge",
+    "microsoft edge": "Microsoft Edge",
+    "vs code": "Visual Studio Code",
+    "vscode": "Visual Studio Code",
+    "visual studio code": "Visual Studio Code",
+    "notepad": "Notepad",
+    "calculator": "Calculator",
+    "kalkulator": "Calculator",
+    "paint": "Paint",
+    "ms paint": "Paint",
+    "discord": "Discord",
+    "whatsapp": "WhatsApp",
+    "telegram": "Telegram",
+    "capcut": "CapCut",
+    "figma": "Figma",
+    "tradingview": "TradingView",
+    "terminal": "Windows Terminal",
+    "windows terminal": "Windows Terminal",
+    "file explorer": "File Explorer",
+    "explorer": "File Explorer",
+    "settings": "Settings",
+    "pengaturan": "Settings",
+    "setelan": "Settings",
+    "microsoft store": "Microsoft Store",
+    "ms store": "Microsoft Store",
+}
+
+
 def match_instant_os_command(text: str) -> _instant_mod.Intent | None:
     """Match Bilingual (`ID` + `EN`) Windows 11 OS commands in `<0.2ms` (`0` VLM tokens)."""
     if not isinstance(text, str):
@@ -2663,7 +2714,7 @@ def match_instant_os_command(text: str) -> _instant_mod.Intent | None:
     if re.search(r"\b(?:dan|serta|and)\b", low) and "date and time" not in low:
         return None
 
-    # 2. Global Media Transport (`pause/putar lagu`, `lagu berikutnya/sebelumnya`, `next/previous track`)
+    # 2. Global Media Transport (`pause/putar lagu`, `klik play/pause`, `lagu berikutnya/sebelumnya`, `next/previous track`)
     if low in (
         "pause lagu",
         "jeda lagu",
@@ -2680,6 +2731,18 @@ def match_instant_os_command(text: str) -> _instant_mod.Intent | None:
         "pause playback",
         "pause audio",
         "pause media",
+        "klik pause",
+        "tekan pause",
+        "pencet pause",
+        "click pause",
+        "klik jeda",
+        "tekan jeda",
+        "pencet jeda",
+        "klik tombol pause",
+        "tekan tombol pause",
+        "pencet tombol pause",
+        "click pause button",
+        "klik tombol jeda",
     ):
         return _make_os_intent("media", "pause")
     if low in ("pause spotify", "jeda spotify", "hentikan spotify", "stop spotify"):
@@ -2700,10 +2763,33 @@ def match_instant_os_command(text: str) -> _instant_mod.Intent | None:
         "resume song",
         "resume playback",
         "play media",
+        "klik play",
+        "tekan play",
+        "pencet play",
+        "click play",
+        "klik putar",
+        "tekan putar",
+        "pencet putar",
+        "klik tombol play",
+        "tekan tombol play",
+        "pencet tombol play",
+        "click play button",
+        "klik tombol putar",
     ):
         return _make_os_intent("media", "play")
     if low in ("putar spotify", "mainkan spotify", "lanjutkan spotify", "play spotify", "resume spotify"):
         return _make_os_intent("media", "play", target="spotify")
+
+    # 2b. Deterministic App Launch/Focus for Voice `"klik <known app>"` (avoids taskbar pixel miss onto neighbor icon!)
+    m_click_app = re.match(
+        r"^(?:klik|click|tekan|pencet|tap|pilih)\s+(?:ikon\s+|icon\s+|aplikasi\s+|app\s+)?([a-z0-9][a-z0-9 .+-]{1,30})$",
+        low,
+    )
+    if m_click_app:
+        cand_app = " ".join(m_click_app.group(1).split())
+        known_app = _VOICE_LAUNCH_APP_SHORTCUTS.get(cand_app)
+        if known_app:
+            return _make_os_intent("app", "launch", target=known_app)
 
     if low in ("play pause", "play/pause", "toggle music", "toggle playback", "toggle lagu", "putar jeda"):
         return _make_os_intent("media", "toggle")
@@ -4497,6 +4583,94 @@ def _patched_session_pointer(self: Any) -> Any:
     return None
 
 
+async def _patched_resolver_find(self: Any, target: str, *, wait_s: float = 1.5) -> Any:
+    """Defense-in-depth `freefall.live.resolve.Resolver.find` patch for opt-in Live Mode:
+    1. Normalizes Indonesian target phrases (`tombol`/`ikon`/`putar`/`jeda`) for UIA `match_ax`.
+    2. When UIA misses/times out, delegates grounding to Spacedive's `WindowsHybridPointer`
+       (Mixed-Omni SoM `#N` + foreground auto-crop + Tier-3 `640x400` 1:1 HiDPI `native.crop`)
+       instead of blind unannotated `ProviderGrounder.locate()`!
+    """
+    t0 = time.perf_counter()
+    norm_target = _normalize_id_target_phrase(str(target or ""))
+    # Detect attached Session via `ax_query.__self__` (bound `Session.ax_query`) or `frame.__self__`
+    session = getattr(self.ax_query, "__self__", None)
+    if session is None or not hasattr(session, "cfg"):
+        session = getattr(self, "_win_session", None)
+
+    if (
+        session is not None
+        and not getattr(session, "local", True)
+        and resolve_platform(getattr(session, "platform", None)) == "windows"
+    ):
+        try:
+            ptr = getattr(self, "_win_hybrid_pointer", None)
+            if ptr is None:
+                ptr = WindowsHybridPointer(session)
+                self._win_hybrid_pointer = ptr
+            captured: list[tuple[int, int]] = []
+
+            async def _capture_dispatch(line: str) -> bool:
+                p_cmd = _patched_parse_line(line)
+                if isinstance(p_cmd, Command) and p_cmd.verb in POINTER and "x" in p_cmd.args and "y" in p_cmd.args:
+                    captured.append((int(p_cmd.args["x"]), int(p_cmd.args["y"])))
+                    return True
+                return False
+
+            pt_res = await ptr.run(
+                f"click {norm_target or target}",
+                frames=session.ring,
+                dispatch=_capture_dispatch,
+                should_stop=lambda: False,
+                stop_after_press=True,
+            )
+            if captured:
+                fx, fy = captured[-1]
+                via = str(getattr(pt_res, "detail", "") or "spacedive-hybrid")
+                if via.startswith("uia:"):
+                    self.stats["ax"] = self.stats.get("ax", 0) + 1
+                elif via.startswith("uia+choice:"):
+                    self.stats["ax_choice"] = self.stats.get("ax_choice", 0) + 1
+                else:
+                    self.stats["grounder"] = self.stats.get("grounder", 0) + 1
+                return _resolve_mod.Found(
+                    fx,
+                    fy,
+                    norm_target or target,
+                    via,
+                    (time.perf_counter() - t0) * 1000.0,
+                    0.9,
+                )
+        except Exception:
+            pass
+
+    return await _ORIG_RESOLVER_FIND(self, norm_target or target, wait_s=wait_s)
+
+
+def _clear_live_agent_stale_refs(agent: Any) -> None:
+    """Clear stale `LiveAgent.refs` whenever the active foreground app changes so old coords are never reused."""
+    s = getattr(agent, "s", None)
+    if s is None:
+        return
+    cur_app = _current_session_app_key(s)
+    prev_app = getattr(agent, "_win_last_refs_app", None)
+    if prev_app is not None and cur_app and cur_app != prev_app:
+        refs = getattr(agent, "refs", None)
+        if isinstance(refs, dict) and refs:
+            refs.clear()
+    if cur_app:
+        agent._win_last_refs_app = cur_app
+
+
+async def _patched_live_agent_tool_find(self: Any, target: str = "") -> dict[str, Any]:
+    _clear_live_agent_stale_refs(self)
+    return await _ORIG_LIVE_AGENT_TOOL_FIND(self, target=target)
+
+
+async def _patched_live_agent_tool_act(self: Any, lines: list[str] | str = ()) -> dict[str, Any]:
+    _clear_live_agent_stale_refs(self)
+    return await _ORIG_LIVE_AGENT_TOOL_ACT(self, lines=lines)
+
+
 # ---------------- Session Receive, Demand-Wake, Persistent Control & Semantic Skills
 async def _patched_session_receive(self: Any, msg: Any) -> None:
     if isinstance(msg, bytes):
@@ -5750,6 +5924,20 @@ def apply() -> bool:
 
     _extend_local_decider_indonesian()
     _extend_resolve_indonesian()
+    _resolve_mod.match_ax = _patched_match_ax
+    _resolve_mod.Resolver.find = _patched_resolver_find  # type: ignore[method-assign]
+    with suppress(Exception):
+        import freefall.live as _live_pkg
+        import freefall.live.agent as _live_agent_mod
+
+        _live_pkg.match_ax = _patched_match_ax  # type: ignore[attr-defined]
+        global _ORIG_LIVE_AGENT_TOOL_ACT, _ORIG_LIVE_AGENT_TOOL_FIND
+        if _ORIG_LIVE_AGENT_TOOL_ACT is None:
+            _ORIG_LIVE_AGENT_TOOL_ACT = _live_agent_mod.LiveAgent.tool_act
+        if _ORIG_LIVE_AGENT_TOOL_FIND is None:
+            _ORIG_LIVE_AGENT_TOOL_FIND = _live_agent_mod.LiveAgent.tool_find
+        _live_agent_mod.LiveAgent.tool_act = _patched_live_agent_tool_act  # type: ignore[method-assign]
+        _live_agent_mod.LiveAgent.tool_find = _patched_live_agent_tool_find  # type: ignore[method-assign]
     ElementTable.lines = _patched_element_table_lines  # type: ignore[method-assign]
     _server_pkg.Hub.control = _patched_hub_control  # type: ignore[method-assign]
     _instant_mod.match = _patched_instant_match

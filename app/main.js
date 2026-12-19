@@ -9,7 +9,7 @@
  * - Tier A 0% CPU 120Hz Live DWM Thumbnail PiP for occluded background targets inside popoverWin.
  */
 
-const { app, BrowserWindow, Tray, Menu, globalShortcut, ipcMain, screen, desktopCapturer, shell, safeStorage } = require("electron");
+const { app, BrowserWindow, Tray, Menu, globalShortcut, ipcMain, screen, desktopCapturer, shell, safeStorage, session } = require("electron");
 const { spawn } = require("child_process");
 const fs = require("fs");
 const os = require("os");
@@ -1164,6 +1164,7 @@ function getTaskbarBottomInsetDip() {
 function broadcastConfig() {
   const payload = {
     ...appConfig,
+    hasGeminiKey: Boolean(String(process.env.GEMINI_API_KEY || process.env.SPACEDIVE_TTS_API_KEY || "").trim()),
     customModels: cachedCustomModels,
     taskbarInsetDip: getTaskbarBottomInsetDip(),
     topBleedDip: OVERLAY_TOP_BLEED_DIP,
@@ -1323,6 +1324,14 @@ function handleVoiceSyncEvent(evObj) {
       parkedAgyWindow = null;
     }
     return;
+  }
+  if (standaloneVoiceActive) {
+    if (
+      (evObj.ev === "voice_chat" && evObj.active === false) ||
+      (evObj.ev === "audio" && !evObj.voiceOpen)
+    ) {
+      return;
+    }
   }
   if (evObj.ev === "voice_chat") {
     lastVoiceChatEvent = evObj;
@@ -1489,6 +1498,10 @@ function handleBridgeMessage(msg) {
     msg.ui === "uipi_paused"
   ) {
     bridgeTaskActive = false;
+    if (msg.ui === "escape" && standaloneVoiceActive) {
+      handleVoiceCancel();
+      sendToBridge({ op: "live_stop" });
+    }
     if (msg.ui !== "uipi_paused" || msg.active !== false) {
       unregisterConfirmEnterShortcut();
     }
@@ -1532,19 +1545,29 @@ function handleBridgeMessage(msg) {
     } else {
       syncNativePipThumbnail();
     }
+  } else if (msg.ui === "live_audio_out") {
+    if (popoverWin && !popoverWin.isDestroyed()) {
+      popoverWin.webContents.send("spacedive:event", msg);
+    }
+    return;
   } else if (msg.ui === "live_transcript") {
-    const who = msg.role === "user" ? "you" : "alice";
-    if (who === "you" && msg.text) {
+    const rawWho = String(msg.who || msg.role || "assistant").toLowerCase();
+    const isUser = rawWho === "user" || rawWho === "you";
+    const whoNorm = isUser ? "user" : "assistant";
+    msg = { ...msg, who: whoNorm };
+    if (isUser && msg.text) {
       lastUserSpokenText = String(msg.text);
     }
-    broadcastVoice({
-      ev: "demo_voice",
-      who,
-      prevUser: lastUserSpokenText,
-      text: String(msg.text || ""),
-      energy: msg.final ? 0.55 : 0.88,
-      hold_s: msg.final ? 2.4 : 1.6,
-    });
+    if (!standaloneVoiceActive) {
+      broadcastVoice({
+        ev: "demo_voice",
+        who: isUser ? "you" : "alice",
+        prevUser: lastUserSpokenText,
+        text: String(msg.text || ""),
+        energy: msg.final ? 0.55 : 0.88,
+        hold_s: msg.final ? 2.4 : 1.6,
+      });
+    }
   } else if (msg.ui === "fly") {
     bridgeTaskStartedAtMs = Date.now();
     const targetDisp = resolveDisplayForPhysicalPoint(msg.x, msg.y);
@@ -1745,6 +1768,15 @@ function createPopoverWindow() {
       popoverWin.webContents.send("spacedive:popover-vis", false);
     }
     if (lastBridgeConnected) popoverWin.webContents.send("spacedive:event", lastBridgeConnected);
+  });
+
+  popoverWin.webContents.on("render-process-gone", () => {
+    handleVoiceCancel();
+    sendToBridge({ op: "live_stop" });
+  });
+
+  popoverWin.on("closed", () => {
+    handleVoiceCancel();
   });
 }
 
@@ -2078,6 +2110,119 @@ function abortRecordingOnShutdown() {
 let voiceSttProc = null;
 let voiceSttSeq = 0;
 let voiceSttPendingWav = new Map();
+let standaloneVoiceActive = false;
+let voiceCancelGen = 0;
+let voiceCancelled = false;
+let voiceSttIdleReapTimer = null;
+const VOICE_STT_IDLE_REAP_MS = 120000;
+
+function clearVoiceSttIdleReapTimer() {
+  if (voiceSttIdleReapTimer) {
+    clearTimeout(voiceSttIdleReapTimer);
+    voiceSttIdleReapTimer = null;
+  }
+}
+
+function scheduleVoiceSttIdleReap() {
+  clearVoiceSttIdleReapTimer();
+  if (standaloneVoiceActive || !voiceSttProc || voiceSttProc.killed || isQuitting) return;
+  voiceSttIdleReapTimer = setTimeout(() => {
+    voiceSttIdleReapTimer = null;
+    if (standaloneVoiceActive || isQuitting) return;
+    if (voiceSttPendingWav.size > 0) {
+      scheduleVoiceSttIdleReap();
+      return;
+    }
+    const proc = voiceSttProc;
+    if (proc && !proc.killed) {
+      appendBridgeLog("[spacedive] idle-reaping voice_stt_worker after 120s inactivity");
+      voiceSttProc = null;
+      try {
+        if (proc.stdin && !proc.stdin.destroyed) proc.stdin.end();
+        proc.kill();
+      } catch {}
+    }
+  }, VOICE_STT_IDLE_REAP_MS);
+  if (voiceSttIdleReapTimer && typeof voiceSttIdleReapTimer.unref === "function") {
+    voiceSttIdleReapTimer.unref();
+  }
+}
+
+function setStandaloneVoiceActive(active, gen) {
+  const want = Boolean(active);
+  if (typeof gen === "number" && Number.isFinite(gen)) {
+    if (want) {
+      voiceCancelGen = gen;
+      voiceCancelled = false;
+    } else if (gen > voiceCancelGen) {
+      voiceCancelGen = gen;
+    }
+  } else if (want) {
+    voiceCancelled = false;
+  }
+  standaloneVoiceActive = want;
+  if (popoverWin && !popoverWin.isDestroyed() && popoverWin.webContents) {
+    try {
+      popoverWin.webContents.setBackgroundThrottling(!want);
+    } catch {}
+  }
+  if (want) {
+    clearVoiceSttIdleReapTimer();
+  } else {
+    scheduleVoiceSttIdleReap();
+  }
+}
+
+function handleVoiceCancel(gen) {
+  if (typeof gen === "number" && Number.isFinite(gen)) {
+    voiceCancelGen = Math.max(voiceCancelGen, gen);
+  }
+  voiceCancelled = true;
+  for (const entry of voiceSttPendingWav.values()) {
+    if (entry && typeof entry === "object") {
+      entry.cancelled = true;
+    }
+  }
+  standaloneVoiceActive = false;
+  if (popoverWin && !popoverWin.isDestroyed() && popoverWin.webContents) {
+    try {
+      popoverWin.webContents.setBackgroundThrottling(true);
+    } catch {}
+  }
+  scheduleVoiceSttIdleReap();
+}
+
+function cleanupAllPendingSttWavs(emitErrorForFinals = false, errMsg = "Local STT worker exited") {
+  for (const [seq, entry] of voiceSttPendingWav.entries()) {
+    voiceSttPendingWav.delete(seq);
+    const wavPath = typeof entry === "string" ? entry : entry && entry.wavPath;
+    if (wavPath) {
+      try {
+        if (fs.existsSync(wavPath)) fs.unlinkSync(wavPath);
+      } catch {}
+    }
+    if (emitErrorForFinals && entry && typeof entry === "object") {
+      if (entry.isFinal) {
+        if (!entry.cancelled && !voiceCancelled && entry.gen === voiceCancelGen) {
+          broadcastEvent({
+            ui: "local_voice_result",
+            text: "",
+            ms: 0,
+            gen: entry.gen,
+            error: errMsg,
+          });
+        }
+      } else if (!entry.cancelled && !voiceCancelled && entry.gen === voiceCancelGen) {
+        broadcastEvent({
+          ui: "local_voice_partial",
+          text: "",
+          ms: 0,
+          gen: entry.gen,
+        });
+      }
+    }
+  }
+}
 
 function resolveVoiceSttPython() {
   const envPy = (process.env.SPACEDIVE_STT_PYTHON || "").trim();
@@ -2096,8 +2241,33 @@ function ensureLocalVoiceSttWorker() {
       cwd: ROOT_DIR,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      env: { ...process.env },
     });
     voiceSttProc = proc;
+    win32.assignProcessToJob(proc);
+
+    if (proc.stderr) {
+      let sttErrBuf = "";
+      proc.stderr.setEncoding("utf8");
+      proc.stderr.on("data", (chunk) => {
+        sttErrBuf += String(chunk || "");
+        let nl;
+        while ((nl = sttErrBuf.indexOf("\n")) >= 0) {
+          const ln = sttErrBuf.slice(0, nl).replace(/\r$/, "").trim();
+          sttErrBuf = sttErrBuf.slice(nl + 1);
+          if (ln) appendBridgeLog(`[voice_stt] ${ln}`);
+        }
+        if (sttErrBuf.length > 4096) {
+          appendBridgeLog(`[voice_stt] ${sttErrBuf.slice(0, 4096)}`);
+          sttErrBuf = "";
+        }
+      });
+    }
+
+    proc.on("error", (err) => {
+      appendBridgeLog(`[spacedive] local voice_stt_worker process error: ${err ? err.message : "unknown"}`);
+    });
+
     const rl = readline.createInterface({ input: proc.stdout });
     rl.on("line", (line) => {
       const s = String(line || "").trim();
@@ -2110,33 +2280,61 @@ function ensureLocalVoiceSttWorker() {
       }
       if (!evObj || (evObj.ev !== "you_stt" && evObj.ev !== "you_partial")) return;
       const seq = Number(evObj.seq || 0);
-      const wavPath = voiceSttPendingWav.get(seq);
-      if (wavPath) {
+      const pendingEntry = voiceSttPendingWav.get(seq);
+      if (pendingEntry) {
         voiceSttPendingWav.delete(seq);
-        try {
-          if (fs.existsSync(wavPath)) fs.unlinkSync(wavPath);
-        } catch {}
+        const wavPath = typeof pendingEntry === "string" ? pendingEntry : pendingEntry.wavPath;
+        if (wavPath) {
+          try {
+            if (fs.existsSync(wavPath)) fs.unlinkSync(wavPath);
+          } catch {}
+        }
+      }
+      if (!standaloneVoiceActive && voiceSttPendingWav.size === 0) {
+        scheduleVoiceSttIdleReap();
+      }
+      const hasEvGen = typeof evObj.gen === "number" && Number.isFinite(evObj.gen);
+      const entryGen =
+        pendingEntry && typeof pendingEntry === "object" && typeof pendingEntry.gen === "number"
+          ? pendingEntry.gen
+          : undefined;
+      const wasEntryCancelled = Boolean(pendingEntry && typeof pendingEntry === "object" && pendingEntry.cancelled);
+      const gen = hasEvGen ? evObj.gen : entryGen !== undefined ? entryGen : voiceCancelGen;
+      if (wasEntryCancelled || voiceCancelled || gen !== voiceCancelGen) {
+        return;
       }
       const text = typeof evObj.text === "string" ? evObj.text.trim() : "";
       const ms = typeof evObj.ms === "number" ? evObj.ms : 0;
+      const engine = typeof evObj.engine === "string" ? evObj.engine : "";
+      const error = typeof evObj.error === "string" ? evObj.error : "";
       if (evObj.ev === "you_partial") {
-        if (text) broadcastVoice({ ev: "you_partial", text });
-        broadcastEvent({ ui: "local_voice_partial", text, ms });
+        if (text) {
+          broadcastVoice({ ev: "you_partial", text });
+          sendToBridge({ op: "voice_partial", text });
+        }
+        broadcastEvent({ ui: "local_voice_partial", text, ms, gen });
         return;
       }
       if (text) {
         broadcastVoice({ ev: "voice_chat", active: true, who: "you", text });
       }
-      broadcastEvent({ ui: "local_voice_result", text, ms, error: evObj.error || "" });
+      broadcastEvent({ ui: "local_voice_result", text, ms, gen, engine, error });
       if (text) {
         bridgeTaskActive = true;
         bridgeTaskStartedAtMs = Date.now();
         sendToBridge({ op: "ask", text, spoken: true });
       }
     });
-    proc.on("exit", () => {
-      if (voiceSttProc === proc) voiceSttProc = null;
+    proc.on("exit", (code, signal) => {
+      if (voiceSttProc === proc) {
+        voiceSttProc = null;
+        clearVoiceSttIdleReapTimer();
+        cleanupAllPendingSttWavs(true, `Local STT worker exited (${code ?? signal ?? "closed"})`);
+      }
     });
+    if (!standaloneVoiceActive) {
+      scheduleVoiceSttIdleReap();
+    }
     return proc;
   } catch (err) {
     appendBridgeLog(`[spacedive] local voice_stt_worker spawn error: ${err ? err.message : "unknown"}`);
@@ -2144,12 +2342,26 @@ function ensureLocalVoiceSttWorker() {
   }
 }
 
-function submitLocalVoiceWavBase64(wavBase64, isFinal = true) {
+function submitLocalVoiceWavBase64(wavBase64, isFinal = true, gen = undefined) {
   if (!wavBase64 || typeof wavBase64 !== "string") return;
+  const hasGen = typeof gen === "number" && Number.isFinite(gen);
+  if (hasGen) {
+    if (gen < voiceCancelGen) return;
+    if (gen > voiceCancelGen) {
+      voiceCancelGen = gen;
+      voiceCancelled = false;
+    }
+  }
+  if (voiceCancelled) return;
+  const effectiveGen = hasGen ? gen : voiceCancelGen;
+
+  clearVoiceSttIdleReapTimer();
   const proc = ensureLocalVoiceSttWorker();
   if (!proc || !proc.stdin || proc.killed) {
     if (isFinal) {
-      broadcastEvent({ ui: "local_voice_result", text: "", ms: 0, error: "Local STT worker unavailable" });
+      broadcastEvent({ ui: "local_voice_result", text: "", ms: 0, gen: effectiveGen, error: "Local STT worker unavailable" });
+    } else {
+      broadcastEvent({ ui: "local_voice_partial", text: "", ms: 0, gen: effectiveGen });
     }
     return;
   }
@@ -2158,48 +2370,26 @@ function submitLocalVoiceWavBase64(wavBase64, isFinal = true) {
     const seq = ++voiceSttSeq;
     const wavPath = path.join(os.tmpdir(), `spacedive_ptt_${process.pid}_${seq}.wav`);
     fs.writeFileSync(wavPath, buf);
-    voiceSttPendingWav.set(seq, wavPath);
-    proc.stdin.write(JSON.stringify({ wav: wavPath, seq, final: Boolean(isFinal) }) + "\n");
+    voiceSttPendingWav.set(seq, { wavPath, isFinal: Boolean(isFinal), gen: effectiveGen });
+    proc.stdin.write(JSON.stringify({ wav: wavPath, seq, final: Boolean(isFinal), gen: effectiveGen }) + "\n");
   } catch (err) {
     if (isFinal) {
-      broadcastEvent({ ui: "local_voice_result", text: "", ms: 0, error: String(err && err.message ? err.message : err) });
-    }
-  }
-}
-
-let localVoiceEscRegistered = false;
-
-function setLocalVoiceGlobalEscape(active) {
-  const want = Boolean(active);
-  if (want === localVoiceEscRegistered) return;
-  if (want) {
-    try {
-      const ok = globalShortcut.register("Escape", () => {
-        setLocalVoiceGlobalEscape(false);
-        bridgeTaskActive = false;
-        unregisterConfirmEnterShortcut();
-        clearNativePipTarget();
-        forceOverlayClickThroughMain();
-        broadcastVoice({ ev: "voice_chat", active: false, who: "alice", text: "" });
-        broadcastVoice({ ev: "audio", voiceOpen: false, mic: 0, alice: 0, bands: [0, 0, 0] });
-        broadcastEvent({ ui: "cancel_all_now" });
-        broadcastEvent({ ui: "clear_ink" });
-        sendToBridge({ op: "stop" });
+      broadcastEvent({
+        ui: "local_voice_result",
+        text: "",
+        ms: 0,
+        gen: effectiveGen,
+        error: String(err && err.message ? err.message : err),
       });
-      localVoiceEscRegistered = Boolean(ok);
-    } catch {
-      localVoiceEscRegistered = false;
+    } else {
+      broadcastEvent({ ui: "local_voice_partial", text: "", ms: 0, gen: effectiveGen });
     }
-  } else {
-    try {
-      globalShortcut.unregister("Escape");
-    } catch {}
-    localVoiceEscRegistered = false;
   }
 }
 
 function triggerLocalVoiceToggleFromHotkey() {
   if (!popoverWin || popoverWin.isDestroyed()) return;
+  if (isDriveTaskActivelyRunning()) return;
   // Voice Mode (Alt+V) lives in the Top-Center Alice Liquid Voice Orb — do NOT pop up the Alt+Space text box!
   ensureLocalVoiceSttWorker();
   ensureLocalVoiceTtsWorker();
@@ -2212,13 +2402,40 @@ function ensureLocalVoiceTtsWorker() {
   if (isQuitting || isVerifyRun) return null;
   if (voiceTtsProc && !voiceTtsProc.killed) return voiceTtsProc;
   if (!fs.existsSync(VOICE_TTS_PY)) return null;
+  const ttsPy = resolveRuntimePython();
+  if (!isPythonExecutableAvailable(ttsPy)) return null;
   try {
-    const proc = spawn("python", ["-B", VOICE_TTS_PY], {
+    const proc = spawn(ttsPy, ["-B", VOICE_TTS_PY], {
       cwd: ROOT_DIR,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      env: { ...process.env },
     });
     voiceTtsProc = proc;
+    win32.assignProcessToJob(proc);
+
+    if (proc.stderr) {
+      let ttsErrBuf = "";
+      proc.stderr.setEncoding("utf8");
+      proc.stderr.on("data", (chunk) => {
+        ttsErrBuf += String(chunk || "");
+        let nl;
+        while ((nl = ttsErrBuf.indexOf("\n")) >= 0) {
+          const ln = ttsErrBuf.slice(0, nl).replace(/\r$/, "").trim();
+          ttsErrBuf = ttsErrBuf.slice(nl + 1);
+          if (ln) appendBridgeLog(`[voice_tts] ${ln}`);
+        }
+        if (ttsErrBuf.length > 4096) {
+          appendBridgeLog(`[voice_tts] ${ttsErrBuf.slice(0, 4096)}`);
+          ttsErrBuf = "";
+        }
+      });
+    }
+
+    proc.on("error", (err) => {
+      appendBridgeLog(`[spacedive] local voice_tts_worker process error: ${err ? err.message : "unknown"}`);
+    });
+
     const rl = readline.createInterface({ input: proc.stdout });
     rl.on("line", (line) => {
       const s = String(line || "").trim();
@@ -2289,6 +2506,8 @@ function quitSpacedive() {
       bridgeProc.kill();
     } catch {}
   }
+  clearVoiceSttIdleReapTimer();
+  cleanupAllPendingSttWavs(false);
   if (voiceTtsProc && !voiceTtsProc.killed) {
     try {
       if (voiceTtsProc.stdin) voiceTtsProc.stdin.end();
@@ -2338,11 +2557,17 @@ ipcMain.on("spacedive:overlay-hit", (_ev, payload) => {
 ipcMain.on("spacedive:action", (_ev, msg) => {
   if (!msg || !msg.action) return;
   switch (msg.action) {
+    case "voice_mode_state":
+      setStandaloneVoiceActive(Boolean(msg.active), msg.gen);
+      break;
+    case "voice_cancel":
+      handleVoiceCancel(msg.gen);
+      break;
     case "voice_wav":
-      submitLocalVoiceWavBase64(msg.wavBase64, true);
+      submitLocalVoiceWavBase64(msg.wavBase64, true, msg.gen);
       break;
     case "voice_wav_partial":
-      submitLocalVoiceWavBase64(msg.wavBase64, false);
+      submitLocalVoiceWavBase64(msg.wavBase64, false, msg.gen);
       break;
     case "voice_prewarm":
       ensureLocalVoiceSttWorker();
@@ -2353,11 +2578,6 @@ ipcMain.on("spacedive:action", (_ev, msg) => {
       break;
     case "local_voice_orb":
       if (msg.payload && typeof msg.payload === "object") {
-        if (msg.payload.ev === "audio") {
-          setLocalVoiceGlobalEscape(Boolean(msg.payload.voiceOpen));
-        } else if (msg.payload.ev === "voice_chat" && msg.payload.active === false) {
-          setLocalVoiceGlobalEscape(false);
-        }
         broadcastVoice(msg.payload);
       }
       break;
@@ -2390,6 +2610,9 @@ ipcMain.on("spacedive:action", (_ev, msg) => {
     }
     case "stop":
       bridgeTaskActive = false;
+      if (standaloneVoiceActive) {
+        handleVoiceCancel();
+      }
       unregisterConfirmEnterShortcut();
       clearNativePipTarget();
       forceOverlayClickThroughMain();
@@ -2423,6 +2646,10 @@ ipcMain.on("spacedive:action", (_ev, msg) => {
       });
       break;
     case "live_start":
+      if (typeof msg.gen === "number" && Number.isFinite(msg.gen)) {
+        voiceCancelGen = msg.gen;
+        voiceCancelled = false;
+      }
       sendToBridge({
         op: "live_start",
         ...(typeof msg.provider === "string" && msg.provider.trim() ? { provider: msg.provider.trim() } : {}),
@@ -2431,6 +2658,15 @@ ipcMain.on("spacedive:action", (_ev, msg) => {
       break;
     case "live_stop":
       sendToBridge({ op: "live_stop" });
+      break;
+    case "live_audio_in":
+      if (typeof msg.pcmB64 === "string" && msg.pcmB64.length > 0) {
+        sendToBridge({
+          op: "live_audio",
+          pcm_b64: msg.pcmB64,
+          rate: Number(msg.rate) || 16000,
+        });
+      }
       break;
     case "save_routine":
       if (msg.name && msg.plan && typeof msg.plan === "object") {
@@ -2631,6 +2867,11 @@ function loadVaultSecretsIntoEnv() {
   if (gem) {
     process.env.GEMINI_API_KEY = gem;
     process.env.SPACEDIVE_TTS_API_KEY = gem;
+    delete process.env.SPACEDIVE_GEMINI_CLEARED;
+  } else if (vault.geminiCleared === true) {
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.SPACEDIVE_TTS_API_KEY;
+    process.env.SPACEDIVE_GEMINI_CLEARED = "1";
   }
   if (oai) {
     process.env.OPENAI_API_KEY = oai;
@@ -2648,14 +2889,18 @@ function saveVaultSecrets(patch) {
 
   if (patch.clearGemini) {
     delete vault.geminiApiKey;
+    vault.geminiCleared = true;
     delete process.env.GEMINI_API_KEY;
     delete process.env.SPACEDIVE_TTS_API_KEY;
+    process.env.SPACEDIVE_GEMINI_CLEARED = "1";
     ttsKeyChanged = true;
   } else if (typeof patch.geminiApiKey === "string" && patch.geminiApiKey.trim()) {
     const val = patch.geminiApiKey.trim();
     vault.geminiApiKey = encryptVaultField(val);
+    delete vault.geminiCleared;
     process.env.GEMINI_API_KEY = val;
     process.env.SPACEDIVE_TTS_API_KEY = val;
+    delete process.env.SPACEDIVE_GEMINI_CLEARED;
     ttsKeyChanged = true;
   }
 
@@ -2683,12 +2928,26 @@ function saveVaultSecrets(patch) {
 
   fs.writeFileSync(SPACEDIVE_SECRETS_PATH, JSON.stringify(vault, null, 2), "utf8");
 
-  // Restart local TTS worker cleanly so new Gemini key takes effect immediately
-  if (ttsKeyChanged && voiceTtsProc && !voiceTtsProc.killed) {
-    try {
-      voiceTtsProc.kill();
+  // Restart local TTS & STT workers cleanly so new/cleared Gemini key takes effect immediately
+  if (ttsKeyChanged) {
+    if (voiceTtsProc && !voiceTtsProc.killed) {
+      try {
+        if (voiceTtsProc.stdin && !voiceTtsProc.stdin.destroyed) voiceTtsProc.stdin.end();
+        voiceTtsProc.kill();
+      } catch {}
       voiceTtsProc = null;
-    } catch {}
+    }
+    if (voiceSttProc && !voiceSttProc.killed) {
+      const oldStt = voiceSttProc;
+      voiceSttProc = null;
+      clearVoiceSttIdleReapTimer();
+      cleanupAllPendingSttWavs(true, "Gemini API key updated");
+      try {
+        if (oldStt.stdin && !oldStt.stdin.destroyed) oldStt.stdin.end();
+        oldStt.kill();
+      } catch {}
+    }
+    broadcastConfig();
   }
 }
 
@@ -2963,6 +3222,16 @@ app.whenReady().then(() => {
   win32.ensureKillOnCloseJob();
   loadVaultSecretsIntoEnv();
   loadCustomModelsFromDisk();
+  if (session && session.defaultSession && typeof session.defaultSession.setPermissionRequestHandler === "function") {
+    session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+      const reqUrl = String((details && details.requestingUrl) || (webContents && webContents.getURL && webContents.getURL()) || "");
+      if ((permission === "media" || permission === "audioCapture") && reqUrl.startsWith("file://")) {
+        callback(true);
+        return;
+      }
+      callback(false);
+    });
+  }
   createOverlayWindow();
   createPopoverWindow();
   createSystemTray();

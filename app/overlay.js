@@ -128,6 +128,8 @@
   let voiceLastTextUpdateSec = 0;
   let lastSeenVoiceSig = "";
   let dismissedVoiceSig = "";
+  let voiceAlicePendingAudio = false;
+  let voiceAliceAudioStartedForSig = false;
   let voiceLastActiveSec = 0;
   let voiceAutoHideTimer = 0;
   let voiceEndHoldUntilSec = 0;
@@ -306,6 +308,8 @@
       if (!voiceOpen && !isDemo && !inEndHold && !showThinking) {
         lastSeenVoiceSig = "";
         dismissedVoiceSig = "";
+        voiceAlicePendingAudio = false;
+        voiceAliceAudioStartedForSig = false;
       }
       const wasVis = aliceCaptionCard.classList.contains("visible");
       aliceCaptionCard.classList.remove("visible", "is-thinking");
@@ -367,20 +371,27 @@
     if (sig !== lastSeenVoiceSig) {
       lastSeenVoiceSig = sig;
       dismissedVoiceSig = "";
+      voiceAliceAudioStartedForSig = false;
       voiceLastActiveSec = nowSec;
       scheduleVoiceCaptionAutoHide(nowSec);
     } else if (
       sig !== dismissedVoiceSig &&
       (isDemo ||
         (voiceOpen &&
-          ((voiceWho === "alice" && aliceLevel > 0.045) ||
+          ((voiceWho === "alice" && (aliceLevel > 0.045 || (voiceAlicePendingAudio && nowSec - voiceLastTextUpdateSec < 14.0))) ||
             (voiceWho === "you" && micLevel > 0.055))))
     ) {
       voiceLastActiveSec = nowSec;
       scheduleVoiceCaptionAutoHide(nowSec);
     }
 
-    if (!isDemo && (sig === dismissedVoiceSig || nowSec - voiceLastActiveSec >= VOICE_CAPTION_IDLE_HIDE_SEC)) {
+    const aliceStillSynthesizing =
+      voiceWho === "alice" &&
+      voiceAlicePendingAudio &&
+      !voiceAliceAudioStartedForSig &&
+      nowSec - voiceLastTextUpdateSec < 14.0;
+
+    if (!isDemo && !aliceStillSynthesizing && (sig === dismissedVoiceSig || nowSec - voiceLastActiveSec >= VOICE_CAPTION_IDLE_HIDE_SEC)) {
       dismissedVoiceSig = sig;
       if (trailingWordSettleTimer) {
         clearTimeout(trailingWordSettleTimer);
@@ -1375,8 +1386,16 @@
               clearVoiceUserPauseTimer();
             }
             if (aliceLevel > 0.045) {
-              if (voiceThinking) {
-                clearVoiceThinkingState();
+              voiceAlicePendingAudio = false;
+              const activeAliceClean = voiceWho === "alice" && voiceText ? voiceText.trim() : "";
+              const activeAliceSig = activeAliceClean ? `alice:${activeAliceClean}` : "";
+              const needReshowSlowTts = Boolean(
+                activeAliceSig && !voiceAliceAudioStartedForSig && dismissedVoiceSig === activeAliceSig
+              );
+              if (activeAliceSig) voiceAliceAudioStartedForSig = true;
+              if (voiceThinking || needReshowSlowTts) {
+                if (voiceThinking) clearVoiceThinkingState();
+                if (needReshowSlowTts) dismissedVoiceSig = "";
                 voiceLastActiveSec = nowSec;
                 renderAliceCaptionCard(nowSec);
               }
@@ -1475,7 +1494,9 @@
               }
               if (nextText !== voiceText || nextWho !== voiceWho) {
                 voiceLastTextUpdateSec = nowSec;
+                voiceAliceAudioStartedForSig = false;
               }
+              voiceAlicePendingAudio = Boolean(v.ttsPending || v.synthesizing);
               voiceWho = "alice";
               voiceText = nextText;
               voicePrevUser = nextPrevUser;
@@ -1526,6 +1547,7 @@
               }
             }
           } else if (nowSec >= demoVoiceUntilSec) {
+            voiceAlicePendingAudio = false;
             clearVoiceThinkingState();
             dismissedThinkingUserSig = "";
             voiceThinkingQuote = "";
@@ -1673,10 +1695,18 @@
         case "task":
           if (ev.state === "done") {
             dismissConfirmPill();
+            if (voiceThinking) {
+              clearVoiceThinkingState();
+              renderAliceCaptionCard(evNowSec);
+            }
             const note = Array.isArray(ev.notes) && ev.notes.length ? ev.notes[ev.notes.length - 1] : "Surfaced ✓";
             setBuddyState("done", note || "Surfaced ✓", 3.6);
           } else if (ev.state === "stopped") {
             dismissConfirmPill();
+            if (voiceThinking) {
+              clearVoiceThinkingState();
+              renderAliceCaptionCard(evNowSec);
+            }
             setBuddyState("hold", "Paused", 3.2);
           } else if (ev.state === "active" && ev.title) {
             setBuddyState("sonar", `3D Sonar • ${ev.title}`, 0);
@@ -1755,9 +1785,17 @@
         case "stopped":
           clearAllInks();
           dismissConfirmPill();
+          if (voiceThinking) {
+            clearVoiceThinkingState();
+            renderAliceCaptionCard(evNowSec);
+          }
           setBuddyState("hold", ev.message || "Paused (Esc ×2)", 3.2);
           break;
         case "error":
+          if (voiceThinking) {
+            clearVoiceThinkingState();
+            renderAliceCaptionCard(evNowSec);
+          }
           setBuddyState("error", ev.message || "Error", 3.8);
           break;
       }
@@ -1950,6 +1988,13 @@
     if (showAliceVoiceOrb && liquidCtx) {
       const orbSettling = activeVoiceSession && (Math.abs(lqRadius - 29.0) > 0.12 || Math.abs(lqCy - 54.0) > 0.12 || Math.abs(lqRadiusVel) > 0.08);
       if (!activeVoiceSession) {
+        if (Math.abs(lqRadius - 29.0) > 0.01 || Math.abs(lqCy - 54.0) > 0.01 || lqRadiusVel !== 0 || lqCyVel !== 0) {
+          lqRadius = 29.0;
+          lqRadiusVel = 0;
+          lqCy = 54.0;
+          lqCyVel = 0;
+          lqEnergy = 0.24;
+        }
         if (orbNeedsDraw && liquidSphereCanvas) {
           liquidCtx.save();
           liquidCtx.setTransform(1, 0, 0, 1, 0, 0);
