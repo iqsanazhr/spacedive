@@ -861,6 +861,14 @@
     if (!text) return;
     const clean = String(text).trim();
     if (!clean) return;
+    if (
+      speechState &&
+      speechState.full === clean &&
+      speechBubble &&
+      speechBubble.classList.contains("visible")
+    ) {
+      return;
+    }
     speechState = {
       full: clean,
       renderedLen: -1,

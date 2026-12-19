@@ -122,6 +122,7 @@
   let ttsPlaySeq = 0;
   let lastTtsFallbackText = "";
   let lastTaskWasSpoken = false;
+  let lastTaskExplicitlyTyped = false;
   let continuousVoiceMode = false;
   let voiceSessionGen = 0;
   let localVoiceResumeTimerId = null;
@@ -712,6 +713,8 @@
     const txt = promptInput.value.trim();
     if (txt.length > 0) {
       lastTaskWasSpoken = false;
+      lastTaskExplicitlyTyped = true;
+      currentTaskSpokeSay = false;
       promptInput.value = "";
       taskTitle = txt;
       taskState = "active";
@@ -722,6 +725,9 @@
       renderSteps();
       if (bridge) bridge.sendAction("ask", { text: txt });
     } else if (bridge) {
+      lastTaskWasSpoken = false;
+      lastTaskExplicitlyTyped = true;
+      currentTaskSpokeSay = false;
       bridge.sendAction("showcase");
     }
   }
@@ -735,6 +741,7 @@
     }
     if (e.key === "Enter") {
       e.preventDefault();
+      if (e.repeat) return;
       submitOrShowcase();
     } else if (e.key === "Escape") {
       e.preventDefault();
@@ -1244,6 +1251,8 @@
   function speakReplyInstant(text, force = false) {
     // Live Mode already speaks natively via Gemini Live audio stream
     if (!force && liveModeState === "active") return;
+    // Explicitly typed commands in Alt+Space stay strictly silent even if continuousVoiceMode was toggled earlier
+    if (!force && lastTaskExplicitlyTyped && !lastTaskWasSpoken) return;
     // Typed commands in Alt+Space stay 100% silent; only Voice Mode (Alt+V) speaks + drives Alice Orb
     if (!force && !lastTaskWasSpoken && !continuousVoiceMode) return;
     if (!voiceReplyTts) {
@@ -1585,6 +1594,7 @@
     livePendingFrames = [];
     continuousVoiceMode = false;
     lastTaskWasSpoken = false;
+    lastTaskExplicitlyTyped = false;
     clearLocalVoiceResumeTimer();
     clearLocalVoiceSttTimer();
     localVoicePartialInFlight = false;
@@ -1647,6 +1657,7 @@
       return;
     }
     lastTaskWasSpoken = true;
+    lastTaskExplicitlyTyped = false;
     setLocalVoiceUI("transcribing");
     clearLocalVoiceSttTimer();
     localVoiceSttTimerId = setTimeout(() => {
@@ -3213,6 +3224,8 @@
               scheduleContinuousVoiceResume(650);
             }
             currentTaskSpokeSay = false;
+            lastTaskExplicitlyTyped = false;
+            if (!continuousVoiceMode) lastTaskWasSpoken = false;
             if (pipActive) applyPipTargetUI(false, 0, "");
           } else if (ev.state === "stopped") {
             cancelSpeechInstant();

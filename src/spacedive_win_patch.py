@@ -5791,17 +5791,42 @@ async def _patched_executor_post_events(self: Any, res: Any) -> None:
         del res.events[posted:]
 
 
+_PURE_RESPONSE_VERBS = frozenset({"say", "answer", "el_answer", "done", "note", "task"})
+_NON_MUTATING_CONFIRMED_VERBS = frozenset({"say", "answer", "el_answer", "done", "note", "task", "ask", "wait"})
+
+
+def _confirmed_is_purely_non_mutating(confirmed: Any) -> bool:
+    """Return True if every entry in `Brain.confirmed` is a non-mutating response/meta command."""
+    if not confirmed:
+        return True
+    for entry in confirmed:
+        if not isinstance(entry, str):
+            return False
+        s = entry.strip()
+        if not s:
+            continue
+        verb = s.split(None, 1)[0].lower().rstrip(":,")
+        if verb not in _NON_MUTATING_CONFIRMED_VERBS:
+            return False
+    return True
+
+
 async def _patched_brain_verify_done(self: Any, summary: str) -> float | None:
-    """Bypass visual screenshot-diff verification for pure conversational Q&A turns (`say` + `done`, no GUI actions)."""
+    """Bypass visual screenshot-diff verification for pure conversational Q&A turns (`say`/`answer` + `done`, no GUI actions)."""
     turn_verbs = getattr(self, "_turn_verbs", None) or set()
     confirmed = getattr(self, "confirmed", None) or []
-    acted = getattr(self, "_last_mutating_cmd", None) is not None
+    mutated = (
+        bool(getattr(self, "_turn_mutated", False))
+        or getattr(self, "_last_dispatch_t", None) is not None
+        or bool(getattr(self, "_opened", None))
+        or getattr(self, "_last_mutating_cmd", None) is not None
+    )
     if (
-        not acted
-        and not confirmed
+        not mutated
         and turn_verbs
-        and turn_verbs <= {"say", "done", "note", "task"}
-        and ("say" in turn_verbs or "done" in turn_verbs)
+        and turn_verbs <= _PURE_RESPONSE_VERBS
+        and bool(turn_verbs & {"say", "answer", "el_answer", "done"})
+        and _confirmed_is_purely_non_mutating(confirmed)
     ):
         return 1.0
     if callable(_ORIG_BRAIN_VERIFY_DONE):
