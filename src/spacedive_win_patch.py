@@ -140,7 +140,7 @@ UNTRUSTED_UIA_CLOSE = "<<<END UNTRUSTED UIA DATA>>>"
 
 WINDOWS_OPEN_COMMAND_LINE = (
     'open "Name"               (open an app, folder, or allowlisted URI/link, or switch to an app: '
-    'open "Notepad", open "Spotify", open "Downloads", open "spotify:search:hindia", open "ms-settings:bluetooth")\n'
+    'open "Notepad", open "Spotify", open "Downloads", open "spotify:search:<query>", open "ms-settings:bluetooth")\n'
     "copy X Y W H              (copy that part of the screenshot to the clipboard as a picture; paste it with press ctrl+v)\n"
     'draw_path "M X Y ..."     (draw smooth 120Hz vector SVG M/L/H/V/Q/C/Z or JSON [[[x,y],...]] strokes on canvas)\n'
     "two_point X1 Y1 X2 Y2     (2-click CAD placement: click X1 Y1, hover-glide 120Hz without dragging to X2 Y2, click X2 Y2)\n"

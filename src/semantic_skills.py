@@ -61,6 +61,18 @@ _SENSITIVE_OR_RISKY_RX = re.compile(
 )
 
 _SLOT_TOKEN_RX = re.compile(r"\{(query|target|app|url)\}")
+_LITERAL_WORD_RX = re.compile(r"[A-Za-z0-9]{2,}")
+
+
+def _has_literal_anchor(pattern: str) -> bool:
+    """Return True only if `pattern` keeps at least 1 real literal word (>=2 alnum chars) after stripping slot tokens.
+
+    Prevents bare-wildcard patterns like `"{query}"` or `"{query} {target}"` from hijacking arbitrary user prompts!
+    """
+    if not isinstance(pattern, str):
+        return False
+    stripped = _SLOT_TOKEN_RX.sub(" ", pattern)
+    return bool(_LITERAL_WORD_RX.search(stripped))
 
 # Canonical bilingual intent families -> extract slots and synthesize bilingual alias patterns
 _BILINGUAL_FAMILIES: tuple[tuple[str, re.Pattern[str], tuple[str, ...]], ...] = (
@@ -401,6 +413,8 @@ class SemanticSkillStore:
             for pat in pats:
                 if not isinstance(pat, str) or not pat.strip():
                     continue
+                if not _has_literal_anchor(pat):
+                    continue
                 try:
                     rx, spec = _compile_pattern_regex(pat)
                     compiled.append((rx, spec, pat, sk))
@@ -712,8 +726,11 @@ class SemanticSkillStore:
         clean_app = _ff_redact((app_context or "").strip()[:120])
 
         primary_pattern, patterns, slots = self._induce_patterns_and_slots(clean_task, executed_steps)
-        if not _is_safe_public_text(primary_pattern, 400):
+        patterns = [p for p in patterns if isinstance(p, str) and _is_safe_public_text(p, 400) and _has_literal_anchor(p)]
+        if not patterns:
             return False
+        if not (_is_safe_public_text(primary_pattern, 400) and _has_literal_anchor(primary_pattern)):
+            primary_pattern = patterns[0]
 
         norm_steps: list[dict[str, Any]] = []
         semantic_anchor_count = 0
@@ -797,6 +814,8 @@ class SemanticSkillStore:
 
         best_match: tuple[float, str, dict[str, str], dict[str, Any]] | None = None
         for rx, specificity, pat_str, sk in compiled_snapshot:
+            if not _has_literal_anchor(pat_str):
+                continue
             m = rx.match(clean_query)
             if not m:
                 continue
