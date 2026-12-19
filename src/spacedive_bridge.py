@@ -158,6 +158,99 @@ _DEICTIC_ASK_RE = re.compile(
     re.I,
 )
 
+_INTERNAL_TASK_NOTE_RE = re.compile(
+    r"(?:verified\s+complete\s+by\s+step_done|without\s+another\s+planner\s+turn|"
+    r"task\s+ended\s+without\s+verification|task\s+exceeded\s+its\s+time\s+limit|"
+    r"model\s+said\s+done\s+but\s+step_done|"
+    r"completed\s+via\s+semantic\s+skill|skill\s+stopped\s+or\s+declined\s+by\s+safety\s+gate|"
+    r"instant\s+open\s+fallback|instant\s+os\s+open\s+fallback|instant\s+os\s+failed|"
+    r"\bno\s+turns\s+left\b|\bopen_not_found\b|\bstep_done\b|\bp\s*=\s*0?\.\d+|"
+    r"^(?:instant(?:\s+os)?|os|skill|fast[- ]?path|error|denied)\s*:)",
+    re.I,
+)
+_FALLBACK_BREADCRUMB_RE = re.compile(r"^instant(?:\s+os)?\s+open\s+fallback\s*->", re.I)
+_FAILURE_TASK_NOTE_RE = re.compile(
+    r"(?:task\s+ended\s+without\s+verification|instant\s+os\s+failed|\bno\s+turns\s+left\b|"
+    r"skill\s+stopped|\(\s*error\s*:|\(\s*denied\b|\bopen_not_found\b|^error\s*:|^denied\s*:)",
+    re.I,
+)
+_TIMEOUT_TASK_NOTE_RE = re.compile(r"task\s+exceeded\s+its\s+time\s+limit", re.I)
+_INSTANT_OPEN_OK_RE = re.compile(r'^instant:\s*open\s+"([^"]+)"\s*\(ok\)', re.I)
+_INSTANT_OS_OPEN_URL_RE = re.compile(r"^instant\s+os:\s*Opened\s+(https?://\S+)(?:\s+in\s+(.+))?$", re.I)
+_INSTANT_OS_PREFIX_RE = re.compile(r"^instant\s+os:\s*", re.I)
+
+
+def _sanitize_user_task_note(note: Any) -> str:
+    """Convert raw internal engine telemetry notes into clean, natural user-facing text while preserving real model notes."""
+    s = " ".join(str(note or "").split()).strip()
+    if not s:
+        return ""
+    if _FALLBACK_BREADCRUMB_RE.match(s):
+        return ""
+    low = s.lower()
+    if low in ("ok", "done", "completed", "answered"):
+        return "Selesai."
+
+    if _TIMEOUT_TASK_NOTE_RE.search(s):
+        return "Maaf, waktu tugas habis."
+
+    if _FAILURE_TASK_NOTE_RE.search(s):
+        return "Maaf, tugasnya belum selesai sempurna."
+
+    m_open = _INSTANT_OPEN_OK_RE.match(s)
+    if m_open:
+        app_name = m_open.group(1).strip()
+        if app_name and not re.match(r"^https?://", app_name, re.I):
+            return f"{app_name} sudah dibuka."
+        return "Sudah dibuka."
+
+    m_url = _INSTANT_OS_OPEN_URL_RE.match(s)
+    if m_url:
+        browser = (m_url.group(2) or "").strip()
+        return f"Sudah dibuka di {browser}." if browser else "Sudah dibuka."
+
+    if re.search(
+        r"verified\s+complete\s+by\s+step_done|without\s+another\s+planner\s+turn|completed\s+via\s+semantic\s+skill",
+        low,
+    ):
+        return "Selesai."
+
+    if _INSTANT_OS_PREFIX_RE.match(s):
+        rest = _INSTANT_OS_PREFIX_RE.sub("", s).strip()
+        if (
+            not rest
+            or _INTERNAL_TASK_NOTE_RE.search(rest)
+            or re.match(r"^[a-z0-9_]+\.[a-z0-9_]+$", rest, re.I)
+            or re.match(r"^Preview:\s*open\s+https?://", rest, re.I)
+        ):
+            return "Selesai."
+        return rest
+
+    if _INTERNAL_TASK_NOTE_RE.search(s):
+        return "Selesai."
+
+    return s
+
+
+def _sanitize_user_task_notes(raw_notes: Any) -> list[str]:
+    """Sanitize a task.notes list, dropping fallback breadcrumbs and generic telemetry when substantive notes exist."""
+    if not isinstance(raw_notes, (list, tuple)):
+        return []
+    cleaned: list[str] = []
+    for raw in raw_notes:
+        cn = _sanitize_user_task_note(raw)
+        if not cn:
+            continue
+        if cleaned and cleaned[-1] == cn:
+            continue
+        cleaned.append(cn)
+    if len(cleaned) > 1:
+        substantive = [n for n in cleaned if n != "Selesai."]
+        if substantive:
+            return substantive
+        return ["Selesai."]
+    return cleaned
+
 
 def _bridge_resample_pcm16(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
     """Linear resample mono PCM16LE from `src_rate` to `dst_rate`."""
@@ -6818,12 +6911,13 @@ class SpacediveSessionBridge:
                                     self._pending_confirm_id = ""
                                 if self.task_active:
                                     self.wake_capture(14.0)
+                                clean_notes = _sanitize_user_task_notes(d.get("notes") or [])
                                 emit_ui(
                                     "task",
                                     task_id=d.get("task_id"),
                                     title=d.get("title", ""),
                                     state=st,
-                                    notes=d.get("notes") or [],
+                                    notes=clean_notes,
                                     origin=d.get("origin", "user"),
                                     **({"routine": d["routine"]} if isinstance(d.get("routine"), dict) else {}),
                                 )

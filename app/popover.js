@@ -1248,6 +1248,54 @@
     }
   }
 
+  const SPOKEN_TELEMETRY_RE =
+    /verified complete by|\bstep_done\b|without another planner turn|task ended without verification|the latest screenshot does not show|\bno turns left\b|\bopen_not_found\b|\bp\s*=\s*0?\.\d+|\(ok\)\s*$|^(?:instant|os|skill|fast[- ]?path|error|denied|skipped|busy)\s*:/i;
+
+  function sanitizeSpokenReply(rawText, currentTitle) {
+    const clean = String(rawText || "").replace(/[`*_#]/g, "").trim();
+    if (!clean) return "";
+
+    // Check internal instant open telemetry: `instant: open "Edge" (ok)`
+    const openMatch = clean.match(/^instant\s*:\s*open\s+["']?([^"'(]+?)["']?(?:\s*\(([^)]+)\))?$/i);
+    if (openMatch) {
+      const targetName = String(openMatch[1] || "").trim();
+      const outcome = String(openMatch[2] || "").toLowerCase();
+      if (outcome.includes("error") || outcome.includes("not_found") || outcome.includes("denied")) {
+        return targetName ? `Maaf, ${targetName} belum berhasil dibuka.` : "Maaf, aplikasinya belum berhasil dibuka.";
+      }
+      if (targetName && !/^https?:\/\//i.test(targetName) && !/^microsoft-edge:/i.test(targetName)) {
+        return `${targetName} sudah dibuka.`;
+      }
+      return "Sudah dibuka ya.";
+    }
+
+    // Check failure / unverified / error telemetry
+    if (
+      /task ended without verification|no turns left|open_not_found|^error\s*:|^denied\s*:|\(error\b/i.test(clean)
+    ) {
+      return "Maaf, tugasnya belum selesai sempurna.";
+    }
+
+    // Check bare status markers or internal verifier / fast-path telemetry
+    if (
+      /^(?:ok|done|completed|finished|surfaced|selesai\.?)$/i.test(clean) ||
+      SPOKEN_TELEMETRY_RE.test(clean)
+    ) {
+      const titleClean = String(currentTitle || "").trim();
+      if (titleClean && titleClean.length <= 48 && /^(?:buka|open)\s+/i.test(titleClean)) {
+        return "Sudah dibuka ya.";
+      }
+      return "Sudah selesai ya.";
+    }
+
+    // Strip any trailing inline debug parentheticals like `(p=0.94)` or `(ok)` if appended to natural text
+    const stripped = clean
+      .replace(/\s*\(\s*p\s*=\s*0?\.\d+[^)]*\)/gi, "")
+      .replace(/\s*\(\s*ok\s*\)\s*$/i, "")
+      .trim();
+    return stripped || "Sudah selesai ya.";
+  }
+
   function speakReplyInstant(text, force = false) {
     // Live Mode already speaks natively via Gemini Live audio stream
     if (!force && liveModeState === "active") return;
@@ -1259,8 +1307,13 @@
       if (continuousVoiceMode) scheduleContinuousVoiceResume(650);
       return;
     }
-    const clean = String(text || "").replace(/[`*_#]/g, "").trim();
-    if (!clean || /^os:[a-z0-9_.-]+/i.test(clean)) {
+    const rawTrimmed = String(text || "").replace(/[`*_#]/g, "").trim();
+    if (!rawTrimmed || /^os:[a-z0-9_.-]+$/i.test(rawTrimmed)) {
+      if (continuousVoiceMode) scheduleContinuousVoiceResume(650);
+      return;
+    }
+    const clean = sanitizeSpokenReply(rawTrimmed, taskTitle);
+    if (!clean) {
       if (continuousVoiceMode) scheduleContinuousVoiceResume(650);
       return;
     }
@@ -3211,11 +3264,12 @@
               }
             });
             setStatusBadge("Surfaced", "#28CD41");
-            const doneNote =
+            const rawDoneNote =
               (typeof ev.note === "string" && ev.note.trim()) ||
               (Array.isArray(ev.notes) && ev.notes.length > 0 ? String(ev.notes[ev.notes.length - 1] || "").trim() : "");
-            if (!currentTaskSpokeSay && doneNote && doneNote.toLowerCase() !== "done") {
-              speakReplyInstant(doneNote, false);
+            const spokenDoneNote = rawDoneNote ? sanitizeSpokenReply(rawDoneNote, taskTitle) : "";
+            if (!currentTaskSpokeSay && spokenDoneNote) {
+              speakReplyInstant(spokenDoneNote, false);
             } else if (
               continuousVoiceMode &&
               !ttsPendingOrPlaying &&

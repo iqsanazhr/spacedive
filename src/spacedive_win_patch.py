@@ -2285,6 +2285,120 @@ def _normalize_id_target_phrase(text: str) -> str:
     return out
 
 
+_ID_OPEN_PREPOSITION_GUARD = re.compile(
+    r"\s+(?:di|pada|dalam|in|on|at|lewat|via|dengan)\s+",
+    re.I,
+)
+
+
+def _has_open_preposition(name: str) -> bool:
+    return bool(_ID_OPEN_PREPOSITION_GUARD.search(str(name or "")))
+
+
+_SITE_SHORTHAND_URLS: dict[str, str] = {
+    "yt": "https://www.youtube.com",
+    "youtube": "https://www.youtube.com",
+    "google": "https://www.google.com",
+    "gmail": "https://mail.google.com",
+    "github": "https://github.com",
+    "chatgpt": "https://chatgpt.com",
+    "gemini": "https://gemini.google.com",
+    "tradingview": "https://www.tradingview.com",
+    "wa": "https://web.whatsapp.com",
+    "whatsapp web": "https://web.whatsapp.com",
+    "ig": "https://www.instagram.com",
+    "instagram": "https://www.instagram.com",
+    "x": "https://x.com",
+    "twitter": "https://x.com",
+    "tiktok": "https://www.tiktok.com",
+    "reddit": "https://www.reddit.com",
+    "canva": "https://www.canva.com",
+    "figma": "https://www.figma.com",
+}
+
+_BROWSER_EXE_ALIASES: dict[str, str] = {
+    "edge": "msedge.exe",
+    "microsoft edge": "msedge.exe",
+    "msedge": "msedge.exe",
+    "chrome": "chrome.exe",
+    "google chrome": "chrome.exe",
+    "firefox": "firefox.exe",
+    "mozilla firefox": "firefox.exe",
+    "brave": "brave.exe",
+    "opera": "opera.exe",
+}
+
+_EXPLICIT_SITE_DOMAIN_RE = re.compile(
+    r"^(?:https?://[^\s\"'<>]+|[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.[a-z]{2,12}(?:/[^\s\"'<>]*)?)$",
+    re.I,
+)
+
+
+def resolve_site_shorthand_url(site_raw: str) -> str | None:
+    """Resolve shorthand site name (`yt`, `youtube`, `github`, ...) or explicit URL/domain into a validated https/http URL."""
+    s = " ".join((site_raw or "").strip().strip("\"'").split())
+    if not s:
+        return None
+    low = s.lower()
+    if low in _SITE_SHORTHAND_URLS:
+        return _SITE_SHORTHAND_URLS[low]
+    if _EXPLICIT_SITE_DOMAIN_RE.fullmatch(s):
+        url = s if low.startswith(("http://", "https://")) else f"https://{s}"
+        if patched_link_error(url) is None:
+            return url
+    return None
+
+
+def _find_windows_browser_exe(exe_name: str) -> str | None:
+    """Locate an installed Windows browser executable safely without shell invocation."""
+    import shutil
+
+    found = shutil.which(exe_name)
+    if found and Path(found).is_file():
+        return found
+    prog_dirs = [
+        os.environ.get("ProgramFiles", r"C:\Program Files"),
+        os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+        os.environ.get("LOCALAPPDATA", ""),
+    ]
+    rel_map: dict[str, tuple[str, ...]] = {
+        "msedge.exe": (r"Microsoft\Edge\Application\msedge.exe",),
+        "chrome.exe": (r"Google\Chrome\Application\chrome.exe",),
+        "firefox.exe": (r"Mozilla Firefox\firefox.exe",),
+        "brave.exe": (r"BraveSoftware\Brave-Browser\Application\brave.exe",),
+        "opera.exe": (r"Programs\Opera\opera.exe", r"Opera\opera.exe"),
+    }
+    for base in prog_dirs:
+        if not base:
+            continue
+        for rel in rel_map.get(exe_name.lower(), ()):
+            cand = Path(base) / rel
+            if cand.is_file():
+                return str(cand)
+    return None
+
+
+def _launch_url_in_windows_browser(url: str, browser_exe: str) -> tuple[bool, str]:
+    """Launch a validated http(s) URL in a specific Windows browser via `subprocess.Popen` (no shell)."""
+    import subprocess
+
+    uri_err = patched_link_error(url)
+    if uri_err is not None:
+        return False, uri_err
+    exe_low = (browser_exe or "").strip().lower()
+    if exe_low not in set(_BROWSER_EXE_ALIASES.values()):
+        return False, "unknown_browser"
+    exe_path = _find_windows_browser_exe(exe_low)
+    if not exe_path:
+        return False, "open_not_found"
+    try:
+        creationflags = 0x00000008 | 0x00000200 if sys.platform == "win32" else 0  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        subprocess.Popen([exe_path, url], close_fds=True, creationflags=creationflags)
+        return True, f"Opened {url} in {Path(exe_path).stem}"
+    except OSError as exc:
+        return False, f"browser_launch_failed: {exc}"
+
+
 def translate_indonesian_instant(text: str) -> str:
     """Translate single-step Indonesian voice/UI commands into canonical `instant.py` English phrases (<0.1ms)."""
     raw = (text or "").strip()
@@ -2365,7 +2479,7 @@ def translate_indonesian_instant(text: str) -> str:
     m_open = re.match(r"^buka(?:\s+aplikasi|\s+folder|\s+jendela)?\s+([\w .'&+~/-]{2,50})$", s, re.I)
     if m_open:
         app_raw = m_open.group(1).strip()
-        if not _instant_mod._TASKY.search(app_raw):
+        if not _instant_mod._TASKY.search(app_raw) and not _has_open_preposition(app_raw):
             mapped = _ID_OPEN_APP_ALIASES.get(app_raw.lower(), app_raw)
             return f"open {mapped}"
 
@@ -2821,6 +2935,37 @@ def match_instant_os_command(text: str) -> _instant_mod.Intent | None:
         "prev song",
     ):
         return _make_os_intent("media", "prev")
+
+    # 2c. Direct Site-in-Browser (`"buka youtube di edge"`, `"buka yt di edge"`, `"open github in chrome"`)
+    m_site_browser = re.match(
+        r"^(?:buka|open|kunjungi|visit|go\s+to)\s+(?:situs\s+|web\s+|website\s+|link\s+|halaman\s+)?"
+        r"(.+?)\s+(?:di|pada|lewat|via|in|on|using|with)\s+(?:browser\s+|aplikasi\s+)?([a-z0-9][a-z0-9 .-]{1,24})$",
+        low,
+    )
+    if m_site_browser:
+        site_part = m_site_browser.group(1).strip()
+        browser_part = " ".join(m_site_browser.group(2).strip().split())
+        browser_exe = _BROWSER_EXE_ALIASES.get(browser_part)
+        resolved_url = resolve_site_shorthand_url(site_part) if browser_exe else None
+        if browser_exe and resolved_url:
+            if browser_exe == "msedge.exe":
+                return _make_os_intent("app", "open_uri", target=f"microsoft-edge:{resolved_url}")
+            return _make_os_intent("app", "open_browser_url", target=resolved_url, value=browser_exe)
+
+    # 2d. Standalone Site Shorthand (`"buka youtube"`, `"buka yt"`, `"open github"`) -> default browser via `app.open_uri`
+    m_site_only = re.match(
+        r"^(?:buka|open|kunjungi|visit|go\s+to)\s+(?:situs\s+|web\s+|website\s+|link\s+)?([a-z0-9][a-z0-9.:/_-]{0,80}(?:\s+web)?)$",
+        low,
+    )
+    if m_site_only:
+        site_tok = " ".join(m_site_only.group(1).strip().split())
+        # Keep desktop apps (`tradingview`, `figma`, `canva`, `whatsapp`) on native app launch unless explicit domain/URL or `whatsapp web`
+        if site_tok in ("yt", "youtube", "google", "gmail", "github", "chatgpt", "gemini", "wa", "whatsapp web", "ig", "instagram", "x", "twitter", "tiktok", "reddit") or (
+            "." in site_tok and not site_tok.endswith(".")
+        ):
+            resolved_url = resolve_site_shorthand_url(site_tok)
+            if resolved_url:
+                return _make_os_intent("app", "open_uri", target=resolved_url)
 
     # 3. System Volume & Per-App Audio Mixer (`volume 50%`, `naikkan/turunkan volume`, `mute/unmute [app]`)
     m_vol_set = re.match(
@@ -3900,10 +4045,15 @@ def _patched_instant_match(
             return os_intent
     res = _ORIG_INSTANT_MATCH(text, last_scroll=last_scroll, now=now, platform=platform, app=app)
     if res is not None:
+        if getattr(res, "kind", "") == "open" and _has_open_preposition(getattr(res, "text", "")):
+            return None
         return res
     translated = translate_indonesian_instant(text)
     if translated != text:
-        return _ORIG_INSTANT_MATCH(translated, last_scroll=last_scroll, now=now, platform=platform, app=app)
+        res_tr = _ORIG_INSTANT_MATCH(translated, last_scroll=last_scroll, now=now, platform=platform, app=app)
+        if res_tr is not None and getattr(res_tr, "kind", "") == "open" and _has_open_preposition(getattr(res_tr, "text", "")):
+            return None
+        return res_tr
     return None
 
 
@@ -4961,29 +5111,92 @@ async def _dispatch_session_os_call(
 
 
 async def _patched_session_run_instant(self: Any, t: Any, intent: Any, decider: Any = None) -> None:
-    """Execute `Intent(kind='os')` directly over WebSocket in `<25ms` (`0` capture wait, `0` VLM tokens)."""
+    """Execute `Intent(kind='os')` directly over WebSocket in `<25ms` (`0` capture wait, `0` VLM tokens),
+    and fall back seamlessly to the AI Brain planner if an instant `open` returns `open_not_found`!"""
     os_spec = parse_instant_os_intent(intent)
     if os_spec is None:
+        if getattr(intent, "kind", "") == "open":
+            # Intercept `open_not_found` on instant `open` and hand off to full AI Brain planner instead of stopping dead!
+            try:
+                async with asyncio.timeout(self.cfg.max_seconds):
+                    await self.fresh()
+                    frame = self.ring.newest() or await self.ring.wait_first()
+                    if frame is None:
+                        raise _instant_mod.InstantError("No screen frame yet: Spacedive needs Screen Recording to act.")
+                    lines = _instant_mod.plan(intent, frame.width, frame.height, self.pointer_px(frame))
+                    b = self.brain(decider=decider, model=_session_mod.NoModel())
+                    await self.publish_tasks()
+                    await b.raw(lines)
+                failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
+                first_err = str(failed[0].extra.get("error") or "") if failed else ""
+                if failed and first_err.split(":")[0].strip() == "open_not_found" and not getattr(self, "stopping", False):
+                    self.tasks.note(f"instant open fallback -> AI planner ({t.title[:80]})", t.id)
+                    plan_brain = self.brain(decider=decider, planning=True)
+                    return await self.plan(plan_brain, t)
+                self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
+                if failed or len(b.timings) < len(lines):
+                    self.stopped.add(t.id)
+                    why = (
+                        first_err
+                        if first_err
+                        else (
+                            "guide_mode"
+                            if failed and b.cfg.guide
+                            else "blocked by the safety gate"
+                            if failed
+                            else "stopped"
+                        )
+                    )
+                    why = self.INSTANT_ERRORS.get(why.split(":")[0], why)
+                    await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
+            except _instant_mod.InstantError as exc:
+                self.stopped.add(t.id)
+                self.tasks.note(str(exc), t.id)
+                await self.emit("error", code="instant", message=str(exc))
+            except TimeoutError:
+                message = "Task exceeded its time limit"
+                self.stopped.add(t.id)
+                self.tasks.note(message, t.id)
+                await self.emit("error", code="timeout", message=message)
+            except Exception as exc:
+                await self.task_crashed(t, exc)
+            self.tasks.done(t.id)
+            self.current = None
+            await self.publish_tasks()
+            await self.label("Listening")
+            return
         return await _ORIG_SESSION_RUN_INSTANT(self, t, intent, decider=decider)
 
     status = "stopped"
     try:
         await self.publish_tasks()
-        async with asyncio.timeout(min(15.0, float(getattr(self.cfg, "max_seconds", 30.0)))):
-            res = await _dispatch_session_os_call(
-                self,
-                domain=str(os_spec.get("domain", "")),
-                action=str(os_spec.get("action", "status")),
-                target=str(os_spec.get("target", "")),
-                target2=str(os_spec.get("target2", "")),
-                value=str(os_spec.get("value", "")),
-                amount=float(os_spec.get("amount", -1.0)),
-                limit=15,
-                mode=self.mode,
-            )
+        dom = str(os_spec.get("domain", ""))
+        act = str(os_spec.get("action", "status"))
+        tgt = str(os_spec.get("target", ""))
+        val = str(os_spec.get("value", ""))
+        if dom == "app" and act == "open_browser_url":
+            if self.mode in ("guide", "dry-run"):
+                res: dict[str, Any] = {"ok": True, "summary": f"Preview: open {tgt} in {val}"}
+            else:
+                ok_br, msg_br = await asyncio.to_thread(_launch_url_in_windows_browser, tgt, val)
+                if ok_br:
+                    res = {"ok": True, "summary": msg_br}
+                else:
+                    res = {"ok": False, "error": msg_br}
+        else:
+            async with asyncio.timeout(min(15.0, float(getattr(self.cfg, "max_seconds", 30.0)))):
+                res = await _dispatch_session_os_call(
+                    self,
+                    domain=dom,
+                    action=act,
+                    target=tgt,
+                    target2=str(os_spec.get("target2", "")),
+                    value=val,
+                    amount=float(os_spec.get("amount", -1.0)),
+                    limit=15,
+                    mode=self.mode,
+                )
         if isinstance(res, dict) and res.get("ok") is not False:
-            dom = os_spec.get("domain")
-            act = os_spec.get("action")
             detail = str(res.get("summary") or res.get("detail") or f"{dom}.{act}").strip()[:160]
             note_txt = f"instant os: {detail}"
             self.tasks.note(note_txt, t.id)
@@ -4991,6 +5204,10 @@ async def _patched_session_run_instant(self: Any, t: Any, intent: Any, decider: 
             status = "done"
         else:
             why = str((res or {}).get("error") or (res or {}).get("reason") or "os action failed")
+            if why.split(":")[0].strip() == "open_not_found" and not getattr(self, "stopping", False):
+                self.tasks.note(f"instant os open fallback -> AI planner ({t.title[:80]})", t.id)
+                plan_brain = self.brain(decider=decider, planning=True)
+                return await self.plan(plan_brain, t)
             self.stopped.add(t.id)
             self.tasks.note(f"instant os failed: {why}"[:240], t.id)
             await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
