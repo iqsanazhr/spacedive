@@ -3094,6 +3094,7 @@ class SpacediveSessionBridge:
         self.active_cmd_ids: list[str] = []
         self._cmd_lock = asyncio.Lock()
         self.secure_rects: list[tuple[int, int, int, int]] = []
+        self._secure_rects_updated_t: float = -1.0
         self.last_ax_elements: list[dict[str, Any]] = []
         self._ax_table_seq: int = 0
         self.element_tables: dict[str, _BridgeElementTable] = {}
@@ -3386,10 +3387,17 @@ class SpacediveSessionBridge:
             if frame.seq <= self._last_sent_seq or self.ws is None:
                 return False
             jpeg_payload = frame.jpeg
-            # `SpacediveSmartBackend` and `capture_window_jpeg` already mask pre-encode;
-            # run fail-closed outgoing check only if `secure_rects` arrived after frame capture.
+            # `SpacediveSmartBackend` and `capture_window_jpeg` mask pre-encode using the rects known at grab time.
+            # Close the TOCTOU window: ALWAYS re-mask outgoing frames if `secure_rects` changed after frame capture
+            # (or if captured by a non-smart backend).
             backend_name = str((frame.meta or {}).get("backend") or "")
-            if self.secure_rects and backend_name not in ("wgc_window", "wgc_smart", "spacedive-smart"):
+            frame_t = float(getattr(frame, "t", 0.0) or 0.0)
+            rects_changed_after_grab = self._secure_rects_updated_t >= 0.0 and (
+                frame_t <= 0.0 or self._secure_rects_updated_t >= (frame_t - 0.05)
+            )
+            if self.secure_rects and (
+                backend_name not in ("wgc_window", "wgc_smart", "spacedive-smart") or rects_changed_after_grab
+            ):
                 try:
                     jpeg_payload = mask_jpeg_secure_rects(
                         jpeg_payload,
@@ -3502,7 +3510,10 @@ class SpacediveSessionBridge:
                 except (TypeError, ValueError):
                     continue
         if from_full_scan or not self.secure_rects or len(parsed_rects) >= len(self.secure_rects) or len(parsed_rects) == 0:
-            self.secure_rects = parsed_rects
+            if parsed_rects != self.secure_rects:
+                self.secure_rects = parsed_rects
+                if parsed_rects:
+                    self._secure_rects_updated_t = self.clock.now()
 
     def _apply_high_il_guard(self, is_high_il: bool) -> str | None:
         if is_high_il:
@@ -4930,6 +4941,39 @@ class SpacediveSessionBridge:
         except OSError:
             return "uipi_elevated_window"
 
+    def _check_canvas_points_against_risky_uia(
+        self,
+        phys_pts: list[tuple[float, float]],
+        *,
+        extra_label: str = "",
+    ) -> str:
+        """Defense-in-depth bridge guard: return risky label if any physical canvas point lands on a risky UIA control."""
+        risky_en = getattr(spacedive_win_patch._local_decide_mod, "RISKY", None)
+        risky_id = getattr(spacedive_win_patch._local_decide_mod, "RISKY_I18N", None)
+        backs_out = getattr(spacedive_win_patch._gate_mod, "BACKS_OUT", None)
+        if risky_en is None or risky_id is None:
+            return ""
+        if extra_label and (risky_en.search(extra_label) or risky_id.search(extra_label)):
+            if not (backs_out and backs_out.match(extra_label.strip())):
+                return spacedive_win_patch.sanitize_untrusted_uia_text(extra_label, max_len=64)
+        tbl = self.element_tables.get(self.latest_table_id) if self.latest_table_id else None
+        if tbl is None or not tbl.phys_by_n:
+            return ""
+        for gx, gy in phys_pts:
+            for phys in tbl.phys_by_n.values():
+                try:
+                    ex, ey = float(phys.get("x", 0)), float(phys.get("y", 0))
+                    ew, eh = float(phys.get("w", 0)), float(phys.get("h", 0))
+                except (TypeError, ValueError):
+                    continue
+                if ew <= 0 or eh <= 0 or not (ex <= gx <= ex + ew and ey <= gy <= ey + eh):
+                    continue
+                lbl = " ".join(str(phys.get(k) or "") for k in ("title", "auto_id") if phys.get(k)).strip()
+                if lbl and (risky_en.search(lbl) or risky_id.search(lbl)):
+                    if not (backs_out and backs_out.match(lbl)):
+                        return spacedive_win_patch.sanitize_untrusted_uia_text(lbl, max_len=64)
+        return ""
+
     async def _exec_canvas_draw_path(
         self,
         raw_value: str,
@@ -5012,6 +5056,17 @@ class SpacediveSessionBridge:
                 "strokes": len(resampled),
                 "samples": total_samples,
             }
+
+        # Guard against direct `canvas.draw_path` over risky UIA controls (financial/delete/send) when called outside DSL SafetyGate
+        if not already_locked and resampled:
+            risky_hit = self._check_canvas_points_against_risky_uia([resampled[0][0], resampled[-1][-1]])
+            if risky_hit:
+                return {
+                    "ok": False,
+                    "domain": "canvas",
+                    "action": "draw_path",
+                    "error": f"safety_denied_risky_control:{risky_hit}",
+                }
 
         # Live `drive` 120Hz (`8.33ms`) streaming with guaranteed `<8.5ms` `try/finally` `MOUSEEVENTF_LEFTUP`
         if _is_foreground_high_il_or_secure_desktop():
@@ -5261,6 +5316,16 @@ class SpacediveSessionBridge:
                 "p1_phys": [round(gx1, 1), round(gy1, 1)],
                 "p2_phys": [round(gx2, 1), round(gy2, 1)],
             }
+
+        if not already_locked:
+            risky_hit = self._check_canvas_points_against_risky_uia([(gx1, gy1), (gx2, gy2)], extra_label=tool_name)
+            if risky_hit:
+                return {
+                    "ok": False,
+                    "domain": "canvas",
+                    "action": "two_point",
+                    "error": f"safety_denied_risky_control:{risky_hit}",
+                }
 
         if _is_foreground_high_il_or_secure_desktop():
             self._apply_high_il_guard(True)
@@ -6778,6 +6843,28 @@ class SpacediveSessionBridge:
                 self._update_secure_rects_from_uia(ax_resp.get("secure_rects"), from_full_scan=True)
             self._speculative_ax_cache = (time.monotonic(), pre_hwnd, ax_resp)
 
+    def _schedule_google_oauth_prewarm(self, provider_spec: str) -> None:
+        """Fire-and-forget background `google_oauth_provider.prewarm_async()` so Turn 1 skips cold `agy acp` boot."""
+        if getattr(self, "_oauth_prewarm_started", False):
+            return
+        self._oauth_prewarm_started = True
+
+        async def _prewarm_runner() -> None:
+            try:
+                import google_oauth_provider as _go_mod
+
+                fn = getattr(_go_mod, "prewarm_async", None)
+                if callable(fn):
+                    model_id = provider_spec.partition(":")[2].strip() or "gemini-helium-low"
+                    try:
+                        await fn(model_id)
+                    except TypeError:
+                        await fn()
+            except Exception as exc:
+                log_err(f"google_oauth_provider.prewarm_async skipped: {type(exc).__name__}: {exc}")
+
+        asyncio.create_task(_prewarm_runner())
+
     async def ws_loop(self) -> None:
         while self.running:
             try:
@@ -6885,6 +6972,9 @@ class SpacediveSessionBridge:
                                     port=self.port,
                                     mode=self.mode,
                                 )
+                                prov_now = str(d.get("provider") or getattr(self.cfg, "provider", "") or "").strip().lower()
+                                if prov_now.startswith(("google-oauth:", "agy:", "antigravity:", "gemini-ultra:")):
+                                    self._schedule_google_oauth_prewarm(prov_now)
                             elif kind == "computer.label.updated":
                                 lbl = str(d.get("label", "Listening"))
                                 det = str(d.get("detail", ""))

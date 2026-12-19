@@ -157,7 +157,10 @@ _WINDOWS_OPEN_LINES = (
     "- Prefer keyboard shortcuts inside an app: ctrl+l focuses a browser address bar, "
     "ctrl+t opens a new tab, ctrl+n a new window or document.\n"
     "- In media or file list apps (such as Spotify or File Explorer), a single click on a track title or row "
-    "often only selects it: use `double X Y` on the track row (or click the Play icon button directly) to start playback."
+    "often only selects it: use `double X Y` on the track row (or click the Play icon button directly) to start playback.\n"
+    "- Batch safe deterministic chains in ONE turn whenever the target input is already visible "
+    '(e.g. `click X Y` then `type "query"` then `press return`, or `press ctrl+l` then `type "url"` then `press return`) '
+    "instead of waiting a full turn after each step."
 )
 
 WINDOWS_BACKGROUND_HINT = (
@@ -1499,6 +1502,7 @@ def _extend_local_decider_indonesian() -> None:
         if inner_b.startswith("^(") and inner_b.endswith(")$"):
             inner_b = inner_b[2:-2]
         _local_decide_mod.BACKS_OUT = re.compile(rf"^({inner_b}|{_ID_BACKS_OUT_WORDS})$", re.I)
+    _gate_mod.BACKS_OUT = _local_decide_mod.BACKS_OUT  # type: ignore[attr-defined]
 
     base_mild = _ORIG_LOCAL_MILD_PATTERN
     if "simpan" not in base_mild:
@@ -4286,7 +4290,20 @@ class WindowsHybridPointer:
     def __init__(self, session: Any) -> None:
         self._s = session
         self._grounder: Any = None
+        self._fast_grounder: Any = None
+        self._fast_grounder_key: str = ""
         self._chooser: Any = None
+
+    @staticmethod
+    def _can_use_direct_fast_grounder(spec: str) -> bool:
+        """True when active grounder is `google-oauth:gemini-helium-*` and a direct Gemini API key is available."""
+        low = (spec or "").strip().lower()
+        if not low.startswith(("google-oauth:gemini-helium", "agy:gemini-helium", "antigravity:gemini-helium")):
+            return False
+        if os.environ.get("SPACEDIVE_GEMINI_CLEARED") == "1":
+            return False
+        api_key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+        return bool(api_key)
 
     def _get_grounder(self) -> Any:
         if self._grounder is None:
@@ -4296,6 +4313,27 @@ class WindowsHybridPointer:
                 spec = "gemini:" + spec.partition(":")[2]
             self._grounder = _resolve_mod.ProviderGrounder(spec, cfg)
         return self._grounder
+
+    def _get_fast_or_primary_grounder(self) -> tuple[Any, Any | None]:
+        """Return `(primary_grounder, fallback_grounder)`:
+        When `google-oauth:gemini-helium-*` is active and `GEMINI_API_KEY` is present, route Tier-2 SoM `#N`
+        and Tier-3 1:1 HiDPI crop grounding to direct `gemini:gemini-3.5-flash-lite` (~719ms warm vs ~4.5s via
+        `agy acp`), falling back cleanly to the configured OAuth grounder if the direct API fails or hits 429.
+        """
+        oauth_grounder = self._get_grounder()
+        cfg = self._s.cfg
+        spec = getattr(cfg, "grounder", "") or getattr(cfg, "provider", "")
+        if self._can_use_direct_fast_grounder(spec):
+            api_key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+            if self._fast_grounder is None or self._fast_grounder_key != api_key:
+                try:
+                    self._fast_grounder = _resolve_mod.ProviderGrounder("gemini:gemini-3.5-flash-lite", cfg)
+                    self._fast_grounder_key = api_key
+                except Exception:
+                    self._fast_grounder = None
+            if self._fast_grounder is not None:
+                return self._fast_grounder, oauth_grounder
+        return oauth_grounder, None
 
     def _get_chooser(self) -> Any:
         if self._chooser is None:
@@ -4568,7 +4606,7 @@ class WindowsHybridPointer:
 
         # ---------------- Tier 2: Foreground Auto-Crop + Mixed-Omni Set-of-Mark (`#N`) VLM Grounding
         t_inf0 = time.perf_counter()
-        grounder = self._get_grounder()
+        grounder, fallback_grounder = self._get_fast_or_primary_grounder()
         crop_off_x, crop_off_y = 0, 0
         search_frame = frame
         wins = (ax_res or {}).get("windows") if isinstance(ax_res, dict) else None
@@ -4625,7 +4663,15 @@ class WindowsHybridPointer:
                         height=search_frame.height,
                         t=frame.t,
                     )
-                    coarse_pt, matched_som_box = await self._locate_with_som(grounder, clean_target, som_frame, som_els)
+                    try:
+                        coarse_pt, matched_som_box = await self._locate_with_som(grounder, clean_target, som_frame, som_els)
+                    except Exception:
+                        if fallback_grounder is not None:
+                            grounder = fallback_grounder
+                            fallback_grounder = None
+                            coarse_pt, matched_som_box = await self._locate_with_som(grounder, clean_target, som_frame, som_els)
+                        else:
+                            raise
                     all_frame_boxes = []
                     for se in som_els:
                         if isinstance(se, dict):
@@ -4645,7 +4691,15 @@ class WindowsHybridPointer:
             try:
                 coarse_pt = await grounder.locate(clean_target, search_frame)
             except Exception as exc:
-                return PointResult(status="error", detail=f"grounder error: {exc}")
+                if fallback_grounder is not None:
+                    try:
+                        grounder = fallback_grounder
+                        fallback_grounder = None
+                        coarse_pt = await grounder.locate(clean_target, search_frame)
+                    except Exception as exc2:
+                        return PointResult(status="error", detail=f"grounder error: {exc2}")
+                else:
+                    return PointResult(status="error", detail=f"grounder error: {exc}")
 
         inf1_ms = (time.perf_counter() - t_inf0) * 1000.0
         if coarse_pt is None:
@@ -4697,7 +4751,15 @@ class WindowsHybridPointer:
                     ox = float(crop_resp["origin_x"])
                     oy = float(crop_resp["origin_y"])
                     patch_frame = Frame(jpeg=patch_bytes, width=pw, height=ph, t=frame.t)
-                    fine_pt = await grounder.locate(clean_target, patch_frame)
+                    try:
+                        fine_pt = await grounder.locate(clean_target, patch_frame)
+                    except Exception:
+                        if fallback_grounder is not None:
+                            grounder = fallback_grounder
+                            fallback_grounder = None
+                            fine_pt = await grounder.locate(clean_target, patch_frame)
+                        else:
+                            raise
                     inf_list.append((time.perf_counter() - t_inf2) * 1000.0)
                     if fine_pt is not None:
                         refined_gx = ox + float(fine_pt[0])
@@ -4766,7 +4828,7 @@ async def _patched_resolver_find(self: Any, target: str, *, wait_s: float = 1.5)
                     return True
                 return False
 
-            pt_res = await ptr.run(
+            pt_res = await ptr.point(
                 f"click {norm_target or target}",
                 frames=session.ring,
                 dispatch=_capture_dispatch,
@@ -5047,12 +5109,12 @@ async def _dispatch_session_os_call(
                 limit=20,
                 mode=eff_mode,
             )
-            if _office_read_is_non_empty(pre_read):
+            if not isinstance(pre_read, dict) or pre_read.get("ok") is not True or _office_read_is_non_empty(pre_read):
                 tgt_desc = sanitize_untrusted_uia_text(clean_target or "active selection", max_len=48)
                 val_desc = sanitize_untrusted_uia_text(clean_value, max_len=48)
                 approved = await _request_os_confirmation(
                     session,
-                    f'Overwrite non-empty Office content at {tgt_desc} with "{val_desc}"',
+                    f'Overwrite Office content at {tgt_desc} with "{val_desc}"',
                 )
                 if not approved:
                     return {
@@ -5063,6 +5125,72 @@ async def _dispatch_session_os_call(
                         "verdict": "deny",
                         "prev_non_empty": True,
                         "reason": "office overwrite not confirmed by user",
+                    }
+
+    # 4. SafetyGate check for live `canvas.draw_path` / `canvas.two_point` OS calls (prevents bypassing DSL SafetyGate!)
+    if clean_domain == "canvas" and clean_action in ("draw_path", "two_point") and not is_preview_mode:
+        if bool(getattr(session, "confirmations", True)):
+            canvas_check_pts: list[tuple[float, float]] = []
+            try:
+                if clean_action == "two_point":
+                    x1, y1, x2, y2, _ = parse_two_point_coords(clean_value)
+                    canvas_check_pts = [(float(x1), float(y1)), (float(x2), float(y2))]
+                else:
+                    strokes_chk = parse_canvas_strokes(clean_value)
+                    if strokes_chk and strokes_chk[0]:
+                        canvas_check_pts.append(strokes_chk[0][0])
+                        if len(strokes_chk[0]) > 1:
+                            canvas_check_pts.append(strokes_chk[0][-1])
+            except Exception:
+                canvas_check_pts = []
+
+            risky_hit_label = ""
+            ax_res_chk = await _query_or_reuse_ax(session, min_seq=0, max_age_s=2.5, timeout_s=0.45)
+            ax_els = (
+                [c for c in (ax_res_chk.get("elements") or []) if isinstance(c, dict)]
+                if isinstance(ax_res_chk, dict)
+                else []
+            )
+            for px, py in canvas_check_pts:
+                for el in ax_els:
+                    if not isinstance(el, dict):
+                        continue
+                    try:
+                        ex = float(el.get("x", 0))
+                        ey = float(el.get("y", 0))
+                        ew = float(el.get("w", 0))
+                        eh = float(el.get("h", 0))
+                    except (TypeError, ValueError):
+                        continue
+                    if ew <= 0 or eh <= 0 or not (ex <= px <= ex + ew and ey <= py <= ey + eh):
+                        continue
+                    el_txt = " ".join(
+                        str(el.get(k) or "") for k in ("title", "label", "help", "id") if el.get(k)
+                    ).strip()
+                    if el_txt and (_local_decide_mod.RISKY.search(el_txt) or _local_decide_mod.RISKY_I18N.search(el_txt)):
+                        if not _gate_mod.BACKS_OUT.match(el_txt.strip()):
+                            risky_hit_label = sanitize_untrusted_uia_text(el_txt, max_len=64)
+                            break
+                if risky_hit_label:
+                    break
+
+            if not risky_hit_label and clean_target:
+                if (_local_decide_mod.RISKY.search(clean_target) or _local_decide_mod.RISKY_I18N.search(clean_target)):
+                    risky_hit_label = sanitize_untrusted_uia_text(clean_target, max_len=64)
+
+            if risky_hit_label:
+                approved = await _request_os_confirmation(
+                    session,
+                    f'Canvas {clean_action} targets risky control "{risky_hit_label}"',
+                )
+                if not approved:
+                    return {
+                        "ok": False,
+                        "domain": "canvas",
+                        "action": clean_action,
+                        "error": "safety_denied",
+                        "verdict": "deny",
+                        "reason": f'canvas {clean_action} over risky control "{risky_hit_label}" not confirmed',
                     }
 
     # Timeout tuned for 120Hz multi-stroke `draw_path` (up to 35s) vs discovery/fast OS ops

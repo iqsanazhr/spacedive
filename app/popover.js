@@ -46,9 +46,11 @@
 
   const popoverConfirmBar = document.getElementById("popoverConfirmBar");
   const popoverConfirmSec = document.getElementById("popoverConfirmSec");
+  const popoverConfirmHeld = document.getElementById("popoverConfirmHeld");
   const popoverConfirmSummary = document.getElementById("popoverConfirmSummary");
   const btnPopoverConfirmCancel = document.getElementById("btnPopoverConfirmCancel");
   const btnPopoverConfirmApprove = document.getElementById("btnPopoverConfirmApprove");
+  const miProviders = document.getElementById("miProviders");
 
   const btnGear = document.getElementById("btnGear");
   const gearDrawer = document.getElementById("gearDrawer");
@@ -193,11 +195,65 @@
   let steps = [];
   let lastStepAt = 0;
 
+  const CONFIRM_SETTLE_MS = 500;
   let activeConfirmId = "";
-  let confirmRemSec = 0;
-  let confirmCountdownTimer = null;
+  let activeConfirmShownAtMs = 0;
 
   let isScreenRecording = false;
+  let prefersReducedMotion = Boolean(
+    typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
+  if (typeof window.matchMedia === "function") {
+    try {
+      const rmMq = window.matchMedia("(prefers-reduced-motion: reduce)");
+      const onRmChange = (ev) => {
+        prefersReducedMotion = Boolean(ev && ev.matches);
+        if (prefersReducedMotion && headerRafId) {
+          cancelAnimationFrame(headerRafId);
+          headerRafId = 0;
+          renderMiniRigStatic(0.14, performance.now());
+        } else if (!prefersReducedMotion && popoverVisible && !document.hidden && !headerRafId) {
+          lastTs = performance.now();
+          headerRafId = requestAnimationFrame(animateHeader);
+        }
+      };
+      if (typeof rmMq.addEventListener === "function") rmMq.addEventListener("change", onRmChange);
+      else if (typeof rmMq.addListener === "function") rmMq.addListener(onRmChange);
+    } catch {}
+  }
+
+  function parseConfirmSummaryAndHeld(rawSummary, explicitHeld) {
+    let base = String(rawSummary || "Confirm action").trim();
+    const heldSet = [];
+    if (Array.isArray(explicitHeld)) {
+      for (const h of explicitHeld) {
+        const clean = String(h || "").trim();
+        if (clean && !heldSet.includes(clean)) heldSet.push(clean);
+      }
+    }
+    const m = base.match(/\s*\(held:\s*([^)]+)\)\s*$/i);
+    if (m) {
+      base = base.slice(0, m.index).trim() || base;
+      const parts = m[1].split(",");
+      for (const p of parts) {
+        const clean = p.trim();
+        if (clean && !heldSet.includes(clean)) heldSet.push(clean);
+      }
+    }
+    return { summary: base, heldText: heldSet.length > 0 ? `Held: ${heldSet.join(", ")}` : "" };
+  }
+
+  function emitOverlayVoiceErrorToast(title, detail) {
+    const cleanDetail = String(detail || "").trim();
+    if (!cleanDetail) return;
+    emitLocalVoiceOrb({
+      ev: "os_toast",
+      title: String(title || "Voice Error"),
+      detail: cleanDetail.slice(0, 140),
+      icon: "warning",
+      ttl_s: 3.4,
+    });
+  }
 
   function applyScreenRecordingState(active) {
     isScreenRecording = Boolean(active);
@@ -217,20 +273,25 @@
   }
 
   function dismissPopoverConfirmBar() {
-    if (confirmCountdownTimer) {
-      clearInterval(confirmCountdownTimer);
-      confirmCountdownTimer = null;
-    }
     activeConfirmId = "";
-    confirmRemSec = 0;
+    activeConfirmShownAtMs = 0;
+    if (popoverConfirmHeld) {
+      popoverConfirmHeld.textContent = "";
+      popoverConfirmHeld.classList.remove("visible");
+    }
     if (popoverConfirmBar) {
       popoverConfirmBar.classList.remove("visible");
     }
     schedulePopoverLayoutSync();
   }
 
-  function replyPopoverConfirm(approved) {
+  function replyPopoverConfirm(approved, ev) {
     if (!activeConfirmId) return;
+    if (approved) {
+      if (ev && !ev.isTrusted) return;
+      // Mandatory 500ms settle guard before Approve activates (matches overlay #confirmPill)
+      if (performance.now() - activeConfirmShownAtMs < CONFIRM_SETTLE_MS) return;
+    }
     const cid = activeConfirmId;
     dismissPopoverConfirmBar();
     const readyDot = lightTheme ? "#1D1D1F" : "#F5F5F7";
@@ -241,13 +302,13 @@
   if (btnPopoverConfirmCancel) {
     btnPopoverConfirmCancel.addEventListener("click", (e) => {
       e.stopPropagation();
-      replyPopoverConfirm(false);
+      replyPopoverConfirm(false, e);
     });
   }
   if (btnPopoverConfirmApprove) {
     btnPopoverConfirmApprove.addEventListener("click", (e) => {
       e.stopPropagation();
-      replyPopoverConfirm(true);
+      replyPopoverConfirm(true, e);
     });
   }
 
@@ -736,7 +797,8 @@
   promptInput.addEventListener("keydown", (e) => {
     if (activeConfirmId && (e.key === "Enter" || e.key === "Escape")) {
       e.preventDefault();
-      replyPopoverConfirm(e.key === "Enter");
+      e.stopPropagation();
+      replyPopoverConfirm(e.key === "Enter", e);
       return;
     }
     if (e.key === "Enter") {
@@ -762,7 +824,7 @@
   window.addEventListener("keydown", (e) => {
     if (activeConfirmId && (e.key === "Enter" || e.key === "Escape")) {
       e.preventDefault();
-      replyPopoverConfirm(e.key === "Enter");
+      replyPopoverConfirm(e.key === "Enter", e);
       return;
     }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "r") {
@@ -2037,12 +2099,25 @@
     } catch (err) {
       cleanupLocalVoiceAudio();
       if (myGen === voiceSessionGen) {
+        const errMsg = String(err && err.message ? err.message : "Microphone unavailable");
+        const hadLive = liveModeState !== "idle" || liveVoiceActive;
+        clearLiveConnectTimer();
+        clearLiveDrainTimer();
+        liveModeState = "idle";
+        liveVoiceActive = false;
+        livePendingFrames = [];
+        teardownPlaybackPipeline();
         setLocalVoiceUI("idle");
-        setStatusBadge("Mic Err", "#FF3B30", String(err && err.message ? err.message : "Microphone unavailable"));
+        setStatusBadge("Mic Err", "#FF3B30", errMsg);
+        if (hadLive && bridge) {
+          bridge.sendAction("live_stop", { gen: myGen });
+        }
         if (continuousVoiceMode) {
           continuousVoiceMode = false;
           if (bridge) bridge.sendAction("voice_mode_state", { active: false, gen: myGen });
         }
+        emitLocalVoiceOrb({ ev: "audio", voiceOpen: false, mic: 0, alice: 0, bands: [0, 0, 0] });
+        emitOverlayVoiceErrorToast("Microphone Error", errMsg);
       }
     }
   }
@@ -2382,7 +2457,7 @@
 
     if (isAuto) {
       if (thinkingPlasmaFill.dataset) thinkingPlasmaFill.dataset.tier = "auto";
-      thinkingPlasmaFill.style.width = "100%";
+      thinkingPlasmaFill.style.transform = "scaleX(1)";
       if (thinkingStatusLabel) {
         thinkingStatusLabel.textContent = fam && fam.id === "auto" ? "Auto" : "Fixed";
         if (thinkingStatusLabel.dataset) thinkingStatusLabel.dataset.tier = "auto";
@@ -2404,10 +2479,10 @@
     const maxLeft = Math.max(minLeft, trackW - 11);
     const orbX = Math.round(minLeft + (pct - 0.14) / 0.86 * (maxLeft - minLeft));
     const clampedX = Math.max(minLeft, Math.min(maxLeft, orbX));
-    const fillW = Math.min(trackW, clampedX + 11);
+    const fillFrac = Math.max(22 / Math.max(1, trackW), Math.min(1, (clampedX + 11) / Math.max(1, trackW)));
 
-    thinkingPlasmaFill.style.width = `${fillW}px`;
-    thinkingOrbThumb.style.left = `${clampedX}px`;
+    thinkingPlasmaFill.style.transform = `scaleX(${fillFrac.toFixed(4)})`;
+    thinkingOrbThumb.style.setProperty("--orb-x", `${clampedX}px`);
   }
 
   function triggerOrbBurst() {
@@ -2767,6 +2842,16 @@
     });
   }
 
+  if (miProviders) {
+    miProviders.addEventListener("click", (e) => {
+      e.stopPropagation();
+      setModelMenuOpen(false);
+      setVoiceMenuOpen(false);
+      setGearOpen(false);
+      if (bridge) bridge.sendAction("open_providers");
+    });
+  }
+
   document.getElementById("miQuit").addEventListener("click", (e) => {
     e.stopPropagation();
     if (bridge) bridge.sendAction("quit");
@@ -2799,9 +2884,13 @@
     }
     popoverVisible = nextVis;
     if (popoverVisible) {
-      lastTs = performance.now();
-      if (!headerRafId) {
-        headerRafId = requestAnimationFrame(animateHeader);
+      if (prefersReducedMotion) {
+        renderMiniRigStatic(0.14, performance.now());
+      } else {
+        lastTs = performance.now();
+        if (!headerRafId) {
+          headerRafId = requestAnimationFrame(animateHeader);
+        }
       }
       promptInput.focus();
     } else if (headerRafId) {
@@ -2815,7 +2904,7 @@
     if (document.hidden && headerRafId) {
       cancelAnimationFrame(headerRafId);
       headerRafId = 0;
-    } else if (!document.hidden && popoverVisible && !headerRafId) {
+    } else if (!document.hidden && popoverVisible && !prefersReducedMotion && !headerRafId) {
       lastTs = performance.now();
       headerRafId = requestAnimationFrame(animateHeader);
     }
@@ -2824,6 +2913,10 @@
   function animateHeader(ts) {
     headerRafId = 0;
     if (!popoverVisible || document.hidden) return;
+    if (prefersReducedMotion) {
+      renderMiniRigStatic(0.14, ts);
+      return;
+    }
 
     const dt = Math.min(0.033, Math.max(0.001, (ts - lastTs) / 1000));
     lastTs = ts;
@@ -2960,11 +3053,15 @@
             }
             ensurePlaybackPipeline().catch(() => {});
           } else if (stRaw === "error") {
+            const liveErr = String(ev.error || ev.detail || "Gemini Live connection error").trim();
             if (liveModeState === "connecting" || liveModeState === "active") {
               fallbackFromLiveToCascade(voiceSessionGen);
             } else {
               liveVoiceActive = false;
               liveModeState = "idle";
+            }
+            if (!popoverVisible) {
+              emitOverlayVoiceErrorToast("Voice Live Fallback", liveErr);
             }
           } else if (stRaw === "stopped" || stRaw === "idle" || stRaw === "closed") {
             clearLiveConnectTimer();
@@ -3067,24 +3164,23 @@
         case "confirm": {
           dismissPopoverConfirmBar();
           activeConfirmId = String(ev.confirm_id || "");
-          confirmRemSec = Math.max(1, Math.ceil(Number(ev.countdown_s || 45)));
+          activeConfirmShownAtMs = performance.now();
+          const initialSec = Math.max(1, Math.ceil(Number(ev.countdown_s || 45)));
+          const parsedConfirm = parseConfirmSummaryAndHeld(ev.summary, ev.held);
           if (popoverConfirmSummary) {
-            popoverConfirmSummary.textContent = String(ev.summary || "Confirm action").trim();
+            popoverConfirmSummary.textContent = parsedConfirm.summary;
+          }
+          if (popoverConfirmHeld) {
+            popoverConfirmHeld.textContent = parsedConfirm.heldText;
+            popoverConfirmHeld.classList.toggle("visible", Boolean(parsedConfirm.heldText));
           }
           if (popoverConfirmSec) {
-            popoverConfirmSec.textContent = `${confirmRemSec}s`;
+            popoverConfirmSec.textContent = `${initialSec}s`;
           }
           if (popoverConfirmBar) {
             popoverConfirmBar.classList.add("visible");
           }
           setStatusBadge("Confirm", "#F59E0B");
-          confirmCountdownTimer = setInterval(() => {
-            confirmRemSec = Math.max(0, confirmRemSec - 1);
-            if (popoverConfirmSec) popoverConfirmSec.textContent = `${confirmRemSec}s`;
-            if (confirmRemSec <= 0) {
-              replyPopoverConfirm(false);
-            }
-          }, 1000);
           break;
         }
         case "confirm_resolved":
@@ -3144,6 +3240,9 @@
             renderSteps();
           } else if (ev.error) {
             setStatusBadge("STT Err", "#FF3B30", ev.error);
+            if (!popoverVisible || continuousVoiceMode) {
+              emitOverlayVoiceErrorToast("Voice STT Error", ev.error);
+            }
             if (continuousVoiceMode) scheduleContinuousVoiceResume(600);
           } else if (continuousVoiceMode) {
             // Silence / empty utterance in continuous mode -> immediately keep listening

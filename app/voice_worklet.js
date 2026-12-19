@@ -21,6 +21,7 @@ class SpacedivePcmCaptureProcessor extends AudioWorkletProcessor {
     this.resamplePos = 0;
     this.prevSample = 0;
     this.lpState = 0;
+    this.filteredBuf = new Float32Array(128);
     if (this.ratio > 1.01) {
       const fc = Math.min(this.targetRate * 0.45, 7200);
       const dt = 1.0 / this.srcRate;
@@ -32,13 +33,14 @@ class SpacedivePcmCaptureProcessor extends AudioWorkletProcessor {
   }
 
   _pushSample(s) {
-    const clamped = s < -1 ? -1 : s > 1 ? 1 : s;
+    const finite = Number.isFinite(s) ? s : 0;
+    const clamped = finite < -1 ? -1 : finite > 1 ? 1 : finite;
     this.sumSq += clamped * clamped;
     this.outBuf[this.outOffset++] = clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
     if (this.outOffset >= this.frameSize) {
       const rms = Math.sqrt(this.sumSq / this.frameSize);
       const transferBuf = this.outBuf.buffer;
-      this.port.postMessage({ pcm: transferBuf, rms }, [transferBuf]);
+      this.port.postMessage({ pcm: transferBuf, rms: Number.isFinite(rms) ? rms : 0 }, [transferBuf]);
       this.outBuf = new Int16Array(this.frameSize);
       this.outOffset = 0;
       this.sumSq = 0;
@@ -60,15 +62,20 @@ class SpacedivePcmCaptureProcessor extends AudioWorkletProcessor {
 
     const alpha = this.lpAlpha;
     let lp = this.lpState;
-    const filtered = new Float32Array(ch.length);
-    for (let i = 0; i < ch.length; i++) {
-      lp += alpha * (ch[i] - lp);
+    if (this.filteredBuf.length < ch.length) {
+      this.filteredBuf = new Float32Array(ch.length);
+    }
+    const filtered = this.filteredBuf;
+    const len = ch.length;
+    for (let i = 0; i < len; i++) {
+      const sample = Number.isFinite(ch[i]) ? ch[i] : 0;
+      lp += alpha * (sample - lp);
       filtered[i] = lp;
     }
     this.lpState = lp;
 
     let pos = this.resamplePos;
-    while (pos < filtered.length) {
+    while (pos < len) {
       const idx = Math.floor(pos);
       const frac = pos - idx;
       const s0 = idx === 0 ? this.prevSample : filtered[idx - 1];
@@ -76,8 +83,8 @@ class SpacedivePcmCaptureProcessor extends AudioWorkletProcessor {
       this._pushSample(s0 + (s1 - s0) * frac);
       pos += this.ratio;
     }
-    this.prevSample = filtered[filtered.length - 1];
-    this.resamplePos = pos - filtered.length;
+    this.prevSample = filtered[len - 1];
+    this.resamplePos = pos - len;
     return true;
   }
 }

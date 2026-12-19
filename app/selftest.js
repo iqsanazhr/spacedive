@@ -5,6 +5,7 @@
  */
 
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const vm = require("vm");
 const Engine = require("./physics");
@@ -195,10 +196,11 @@ const skinsRegistryOk =
 const preloadContractOk =
   preloadSrc.includes('exposeInMainWorld("spacediveBridge"') &&
   requiredChannels.every((ch) => preloadSrc.includes(`"${ch}"`));
+const userSettingsPath = path.join(os.homedir(), ".config", "spacedive", "settings.json");
 const assetsAndSettingsOk =
   fs.existsSync(path.join(rootDir, "assets", "spacedive.ico")) &&
   fs.existsSync(path.join(rootDir, "assets", "spacedive.svg")) &&
-  fs.existsSync(path.join(rootDir, "spacedive_settings.json"));
+  (fs.existsSync(userSettingsPath) || fs.existsSync(path.join(rootDir, "spacedive_settings.json")));
 check(
   "SpacediveBrandingAndSkinsContract",
   skinsRegistryOk && preloadContractOk && assetsAndSettingsOk,

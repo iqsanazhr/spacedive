@@ -19,13 +19,18 @@ from __future__ import annotations
 from contextlib import contextmanager
 import hashlib
 import json
-import msvcrt
 import os
 from pathlib import Path
 import re
 import threading
 import time
 from typing import Any, Iterator
+from urllib.parse import quote as _url_quote, quote_plus as _url_quote_plus
+
+try:
+    import msvcrt  # type: ignore
+except ImportError:
+    msvcrt = None  # type: ignore
 
 try:
     from freefall.redact import redact as _ff_redact
@@ -54,14 +59,84 @@ _POLITE_PREFIX_RX = re.compile(
 
 _SENSITIVE_OR_RISKY_RX = re.compile(
     r"\b(?:password|passwd|passcode|kata\s+sandi|sandi|pin\b|otp\b|cvv\b|2fa\b|secret|api[_\s-]?key|"
-    r"access[_\s-]?token|private[_\s-]?key|credit\s+card|kartu\s+kredit|rekening|transfer\s+saldo|"
-    r"bayar\b|beli\b|checkout\b|purchase\b|hapus\s+permanen|delete\s+permanently|format\s+disk|"
-    r"kosongkan\s+recycle)\b",
+    r"access[_\s-]?token|private[_\s-]?key|token\b|auth\b|login\b|sign\s*in\b|credit\s+card|kartu\s+kredit|"
+    r"rekening|transfer\s+saldo|bayar\b|beli\b|checkout\b|purchase\b|order\b|sell\b|long\b|short\b|"
+    r"withdraw\b|hapus\s+permanen|delete\s+permanently|format\s+disk|kosongkan\s+recycle)\b",
     re.IGNORECASE,
 )
 
 _SLOT_TOKEN_RX = re.compile(r"\{(query|target|app|url)\}")
 _LITERAL_WORD_RX = re.compile(r"[A-Za-z0-9]{2,}")
+_APP_PAREN_PROC_RX = re.compile(r"\(([A-Za-z0-9_. -]{2,48})\)\s*$")
+_URL_TARGET_RX = re.compile(r"^(?:https?://|spotify:|ms-settings:|mailto:)", re.IGNORECASE)
+_QUERY_FILLER_PREFIX_RX = re.compile(r"^(?:lagu|musik|video|vidio|film|song|track|music)\s+", re.IGNORECASE)
+
+
+def _normalize_app_context(raw_app: str) -> str:
+    """Normalize dynamic window titles like '.Feast - Nina (Spotify)' -> 'Spotify'."""
+    s = _ff_redact((raw_app or "").strip())
+    if not s:
+        return ""
+    m = _APP_PAREN_PROC_RX.search(s)
+    if m:
+        proc = m.group(1).strip()
+        if proc.lower().endswith(".exe"):
+            proc = proc[:-4]
+        return proc[:64]
+    low = s.lower()
+    for known, canonical in (
+        ("spotify", "Spotify"),
+        ("tradingview", "TradingView"),
+        ("microsoft edge", "msedge"),
+        ("google chrome", "chrome"),
+        ("visual studio code", "Code"),
+        ("whatsapp", "WhatsApp"),
+        ("paint", "mspaint"),
+        ("notepad", "Notepad"),
+        ("settings", "SystemSettings"),
+    ):
+        if known in low:
+            return canonical
+    # Fallback: take last dash-separated app segment or strip .Root
+    if " - " in s:
+        s = s.rsplit(" - ", 1)[-1].strip()
+    if s.lower().endswith(".root"):
+        s = s[:-5]
+    if s.lower().endswith(".exe"):
+        s = s[:-4]
+    return s[:64]
+
+
+def _extract_step_slots(steps: list[dict[str, Any]]) -> set[str]:
+    """Return the set of all `{slot}` token names actually referenced inside normalized skill steps."""
+    used: set[str] = set()
+    for st in steps:
+        if not isinstance(st, dict):
+            continue
+        for field in ("target", "text"):
+            val = st.get(field)
+            if isinstance(val, str):
+                used.update(_SLOT_TOKEN_RX.findall(val))
+    return used
+
+
+def _trace_has_undo_or_backtrack(steps: list[dict[str, Any]]) -> bool:
+    """Return True if an executed trace contains Undo / Ctrl+Z recovery steps (poor skill candidate)."""
+    for st in steps:
+        if not isinstance(st, dict):
+            continue
+        kind = str(st.get("kind") or "").lower()
+        if kind == "press":
+            combo = str(st.get("combo") or "").strip().lower()
+            if combo in ("control+z", "ctrl+z", "cmd+z", "meta+z"):
+                return True
+        sel = st.get("selector")
+        if isinstance(sel, dict):
+            title = str(sel.get("title") or "").strip().lower()
+            auto_id = str(sel.get("auto_id") or "").strip().lower()
+            if title in ("undo", "urungkan") or auto_id in ("undo", "undobutton"):
+                return True
+    return False
 
 
 def _has_literal_anchor(pattern: str) -> bool:
@@ -345,12 +420,29 @@ def _parse_dsl_line_to_step_dict(line: str) -> dict[str, Any] | None:
 
 def _parameterize_string(raw_val: str, slots: dict[str, str]) -> str:
     out = raw_val
-    # Replace longest slot value first so overlapping substrings don't clobber each other
+    # Replace longest slot value first so overlapping substrings don't clobber each other.
+    # Also match URL-encoded (%20 / +) variants and filler-stripped media queries ("lagu nina" -> "nina").
     for slot_key, slot_val in sorted(slots.items(), key=lambda kv: len(kv[1]), reverse=True):
         if not slot_val:
             continue
-        pattern = re.compile(re.escape(slot_val), re.IGNORECASE)
-        out = pattern.sub("{" + slot_key + "}", out)
+        candidates: list[str] = [slot_val]
+        q_pct = _url_quote(slot_val, safe="")
+        q_plus = _url_quote_plus(slot_val)
+        for enc in (q_pct, q_plus):
+            if enc and enc not in candidates:
+                candidates.append(enc)
+        stripped = _QUERY_FILLER_PREFIX_RX.sub("", slot_val).strip()
+        if stripped and len(stripped) >= 2 and stripped.lower() != slot_val.lower():
+            candidates.append(stripped)
+            for enc in (_url_quote(stripped, safe=""), _url_quote_plus(stripped)):
+                if enc and enc not in candidates:
+                    candidates.append(enc)
+        for cand in sorted(candidates, key=len, reverse=True):
+            pattern = re.compile(re.escape(cand), re.IGNORECASE)
+            nxt = pattern.sub("{" + slot_key + "}", out)
+            if nxt != out:
+                out = nxt
+                break
     return out
 
 
@@ -367,6 +459,9 @@ class SemanticSkillStore:
 
     @contextmanager
     def _interprocess_file_lock(self) -> Iterator[None]:
+        if msvcrt is None:
+            yield
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fh = open(self._lock_path, "a+b")
         locked = False
@@ -406,6 +501,8 @@ class SemanticSkillStore:
         for sk in skills:
             if not isinstance(sk, dict):
                 continue
+            steps = sk.get("steps")
+            used_slots = _extract_step_slots(steps) if isinstance(steps, list) else set()
             pats = sk.get("patterns")
             if not isinstance(pats, list) or not pats:
                 p0 = sk.get("pattern")
@@ -414,6 +511,10 @@ class SemanticSkillStore:
                 if not isinstance(pat, str) or not pat.strip():
                     continue
                 if not _has_literal_anchor(pat):
+                    continue
+                declared_slots = set(_SLOT_TOKEN_RX.findall(pat))
+                # Never index a parameterized pattern whose declared {slots} are NOT grounded in steps!
+                if declared_slots and not declared_slots.issubset(used_slots):
                     continue
                 try:
                     rx, spec = _compile_pattern_regex(pat)
@@ -465,7 +566,7 @@ class SemanticSkillStore:
         }
         serialized = json.dumps(payload, ensure_ascii=False, indent=2)
         scrubbed = _ff_redact(serialized)
-        if "[redacted]" in scrubbed and "[redacted]" not in serialized:
+        if scrubbed != serialized:
             # Never persist any payload where redaction found a live credential
             return False
 
@@ -723,7 +824,7 @@ class SemanticSkillStore:
             return False
         if not isinstance(executed_steps, list) or not executed_steps:
             return False
-        clean_app = _ff_redact((app_context or "").strip()[:120])
+        clean_app = _normalize_app_context(app_context)
 
         primary_pattern, patterns, slots = self._induce_patterns_and_slots(clean_task, executed_steps)
         patterns = [p for p in patterns if isinstance(p, str) and _is_safe_public_text(p, 400) and _has_literal_anchor(p)]
@@ -748,6 +849,21 @@ class SemanticSkillStore:
 
         if not norm_steps or semantic_anchor_count == 0:
             return False
+        if _trace_has_undo_or_backtrack(norm_steps):
+            return False
+
+        # Strict slot-grounding validation: every {slot} declared in patterns MUST appear in norm_steps!
+        used_step_slots = _extract_step_slots(norm_steps)
+        patterns = [
+            p for p in patterns
+            if not (declared := set(_SLOT_TOKEN_RX.findall(p))) or declared.issubset(used_step_slots)
+        ]
+        if not patterns:
+            return False
+        primary_declared = set(_SLOT_TOKEN_RX.findall(primary_pattern))
+        if primary_declared and not primary_declared.issubset(used_step_slots):
+            primary_pattern = patterns[0]
+        grounded_slot_names = sorted(used_step_slots)
 
         starts_with_open = norm_steps[0]["kind"] == "open"
         skill_key = f"{primary_pattern.lower()}|{(clean_app.lower() if not starts_with_open else '*')}"
@@ -762,17 +878,18 @@ class SemanticSkillStore:
 
                 updated = False
                 for idx, sk in enumerate(existing_skills):
-                    if sk.get("id") == skill_id or sk.get("pattern") == primary_pattern:
+                    if sk.get("id") == skill_id:
                         merged_pats = list(dict.fromkeys([*patterns, *(sk.get("patterns") or [])]))
                         existing_skills[idx] = {
                             "id": skill_id,
                             "pattern": primary_pattern,
                             "patterns": merged_pats,
-                            "slot_names": sorted(slots.keys()),
+                            "slot_names": grounded_slot_names,
                             "app_context": clean_app,
                             "starts_with_open": starts_with_open,
                             "steps": norm_steps,
                             "success_count": int(sk.get("success_count") or 1) + 1,
+                            "fail_count": 0,
                             "updated_at": now_ts,
                         }
                         updated = True
@@ -785,11 +902,12 @@ class SemanticSkillStore:
                             "id": skill_id,
                             "pattern": primary_pattern,
                             "patterns": patterns,
-                            "slot_names": sorted(slots.keys()),
+                            "slot_names": grounded_slot_names,
                             "app_context": clean_app,
                             "starts_with_open": starts_with_open,
                             "steps": norm_steps,
                             "success_count": 1,
+                            "fail_count": 0,
                             "updated_at": now_ts,
                         },
                     )
@@ -800,6 +918,35 @@ class SemanticSkillStore:
                 )
                 return self._save_skills_atomic(existing_skills[:MAX_SKILLS])
 
+    def record_failure(self, skill_id: str, max_failures: int = 2) -> bool:
+        """Increment failure count for `skill_id` and auto-evict broken skills after `max_failures`."""
+        sid = (skill_id or "").strip()
+        if not sid:
+            return False
+        with self._mem_lock:
+            with self._interprocess_file_lock():
+                self._cached_stat = None
+                self._ensure_loaded()
+                existing_skills = list(self._skills)
+                changed = False
+                kept: list[dict[str, Any]] = []
+                for sk in existing_skills:
+                    if sk.get("id") == sid:
+                        fails = int(sk.get("fail_count") or 0) + 1
+                        changed = True
+                        if fails >= max(1, int(max_failures)):
+                            # Evict broken/stale skill
+                            continue
+                        updated_sk = dict(sk)
+                        updated_sk["fail_count"] = fails
+                        updated_sk["updated_at"] = round(time.time(), 3)
+                        kept.append(updated_sk)
+                    else:
+                        kept.append(sk)
+                if not changed:
+                    return False
+                return self._save_skills_atomic(kept[:MAX_SKILLS])
+
     def match_task(self, text: str, frontmost_app: str = "") -> dict[str, Any] | None:
         """<2ms bilingual pattern matcher extracting multi-word slot parameters."""
         clean_query = _clean_task_phrase(text)
@@ -807,7 +954,7 @@ class SemanticSkillStore:
             return None
 
         self._ensure_loaded()
-        fg_low = (frontmost_app or "").strip().lower()
+        fg_low = _normalize_app_context(frontmost_app).lower()
 
         with self._mem_lock:
             compiled_snapshot = list(self._compiled)
@@ -820,7 +967,7 @@ class SemanticSkillStore:
             if not m:
                 continue
 
-            sk_app = str(sk.get("app_context") or "").strip().lower()
+            sk_app = _normalize_app_context(str(sk.get("app_context") or "")).lower()
             starts_open = bool(sk.get("starts_with_open"))
             # If the skill is strictly in-app (no `open` step & no app name in pattern) and a different app is frontmost
             if not starts_open and sk_app and fg_low and (sk_app not in fg_low and fg_low not in sk_app):
@@ -923,7 +1070,9 @@ class SemanticSkillStore:
         return best_el if best_score >= 60.0 else None
 
     @staticmethod
-    def _render_template_text(template: str, params: dict[str, Any]) -> str | None:
+    def _render_template_text(template: str, params: dict[str, Any], *, url_encode: bool = False) -> str | None:
+        is_url_tmpl = url_encode or bool(_URL_TARGET_RX.match(template or ""))
+
         def _repl(m: re.Match[str]) -> str:
             key = m.group(1)
             if key not in params:
@@ -931,6 +1080,8 @@ class SemanticSkillStore:
             val = str(params[key]).strip()
             if not _is_safe_public_text(val, MAX_SLOT_CHARS):
                 raise ValueError(key)
+            if is_url_tmpl and key != "url":
+                return _url_quote(val, safe="")
             return val
 
         try:

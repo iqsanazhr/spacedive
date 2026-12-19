@@ -10,7 +10,7 @@
  */
 
 const { app, BrowserWindow, Tray, Menu, globalShortcut, ipcMain, screen, desktopCapturer, shell, safeStorage, session } = require("electron");
-const { spawn } = require("child_process");
+const { spawn, spawnSync } = require("child_process");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
@@ -82,11 +82,18 @@ function resolveTrayIconPath() {
   if (fs.existsSync(APP_ICON_PNG_PATH)) return APP_ICON_PNG_PATH;
   return null;
 }
-const SETTINGS_PATH = path.join(ROOT_DIR, "spacedive_settings.json");
+const LEGACY_SETTINGS_PATH = path.join(ROOT_DIR, "spacedive_settings.json");
 const SPACEDIVE_CFG_DIR = path.join(os.homedir(), ".config", "spacedive");
+const SETTINGS_PATH = path.join(SPACEDIVE_CFG_DIR, "settings.json");
 const SPACEDIVE_TOML_PATH = path.join(SPACEDIVE_CFG_DIR, "config.toml");
 const SPACEDIVE_SECRETS_PATH = path.join(SPACEDIVE_CFG_DIR, "secrets.json");
 const SPACEDIVE_CUSTOM_MODELS_PATH = path.join(SPACEDIVE_CFG_DIR, "custom_models.json");
+const OPEN_EXTERNAL_ALLOWLIST = new Set([
+  "aistudio.google.com",
+  "github.com",
+  "ollama.com",
+  "platform.openai.com",
+]);
 const MODEL_CHOICES = [
   { id: "google-oauth:gemini-helium-minimal", label: "Gemini Helium (Minimal) · Instant [Ultra]" },
   { id: "google-oauth:gemini-helium-low", label: "Gemini Helium (Low) · Ultra-Fast [Ultra]" },
@@ -118,6 +125,37 @@ const MODEL_CHOICES = [
   { id: "openai:gpt-6.1-sol", label: "GPT 6.1 Sol (OmniAI)" },
 ];
 
+function sanitizeTomlModelSpec(raw) {
+  const s = String(raw || "")
+    .replace(/[\r\n\t"\\]/g, "")
+    .trim();
+  if (!s || !s.includes(":")) return "";
+  return /^[a-zA-Z0-9._:/-]+$/.test(s) ? s : "";
+}
+
+function getDefaultModelProvider() {
+  return resolveAgyBinaryPath() ? "google-oauth:gemini-4-hydrogen-low" : "gemini:gemini-2.5-flash";
+}
+
+function ensureDefaultConfigToml(preferredModelSpec) {
+  if (isVerifyRun) return;
+  try {
+    if (fs.existsSync(SPACEDIVE_TOML_PATH)) return;
+    fs.mkdirSync(SPACEDIVE_CFG_DIR, { recursive: true });
+    const raw = !preferredModelSpec || preferredModelSpec === "auto"
+      ? getDefaultModelProvider()
+      : preferredModelSpec;
+    const effective = sanitizeTomlModelSpec(raw) || "gemini:gemini-2.5-flash";
+    const defaultToml = [
+      "# Spacedive default runtime configuration (auto-generated)",
+      `provider = "${effective}"`,
+      `grounder = "${effective}"`,
+      "",
+    ].join("\n");
+    fs.writeFileSync(SPACEDIVE_TOML_PATH, defaultToml, "utf8");
+  } catch {}
+}
+
 function readProviderFromConfigToml() {
   try {
     if (!fs.existsSync(SPACEDIVE_TOML_PATH)) return "";
@@ -132,15 +170,21 @@ function readProviderFromConfigToml() {
 function syncModelToConfigToml(modelSpec) {
   if (isVerifyRun) return;
   try {
-    if (!fs.existsSync(SPACEDIVE_TOML_PATH)) return;
-    const effective = !modelSpec || modelSpec === "auto" ? "google-oauth:gemini-helium-low" : String(modelSpec).trim();
-    if (!effective || !effective.includes(":")) return;
+    const raw = !modelSpec || modelSpec === "auto"
+      ? (resolveAgyBinaryPath() ? "google-oauth:gemini-helium-low" : "gemini:gemini-2.5-flash")
+      : String(modelSpec).trim();
+    const effective = sanitizeTomlModelSpec(raw);
+    if (!effective) return;
+    if (!fs.existsSync(SPACEDIVE_TOML_PATH)) {
+      ensureDefaultConfigToml(effective);
+      return;
+    }
     let txt = fs.readFileSync(SPACEDIVE_TOML_PATH, "utf8");
     if (/^\s*provider\s*=\s*"[^"]*"/m.test(txt)) {
-      txt = txt.replace(/^(\s*provider\s*=\s*)"[^"]*"/m, `$1"${effective}"`);
+      txt = txt.replace(/^(\s*provider\s*=\s*)"[^"]*"/m, (_m, p1) => `${p1}"${effective}"`);
     }
     if (/^\s*grounder\s*=\s*"[^"]*"/m.test(txt)) {
-      txt = txt.replace(/^(\s*grounder\s*=\s*)"[^"]*"/m, `$1"${effective}"`);
+      txt = txt.replace(/^(\s*grounder\s*=\s*)"[^"]*"/m, (_m, p1) => `${p1}"${effective}"`);
     }
     fs.writeFileSync(SPACEDIVE_TOML_PATH, txt, "utf8");
   } catch {}
@@ -162,10 +206,35 @@ function resolveRuntimePython() {
   }
   return "python";
 }
+const pythonAvailCache = new Map();
 function isPythonExecutableAvailable(pyCmd) {
-  if (!pyCmd) return false;
-  if (pyCmd === "python" || pyCmd === "python.exe") return true;
-  return fs.existsSync(pyCmd);
+  if (!pyCmd || typeof pyCmd !== "string") return false;
+  const cmd = pyCmd.trim();
+  if (!cmd) return false;
+  if (pythonAvailCache.has(cmd)) return pythonAvailCache.get(cmd);
+  let ok = false;
+  const isBare = cmd === "python" || cmd === "python.exe" || cmd === "py" || cmd === "py.exe";
+  if (!isBare && !fs.existsSync(cmd)) {
+    pythonAvailCache.set(cmd, false);
+    return false;
+  }
+  try {
+    if (typeof spawnSync === "function") {
+      const res = spawnSync(cmd, ["--version"], {
+        windowsHide: true,
+        timeout: 2500,
+        encoding: "utf8",
+      });
+      const combined = `${res && res.stdout ? res.stdout : ""} ${res && res.stderr ? res.stderr : ""}`;
+      ok = Boolean(res && res.status === 0 && /Python\s+\d+\.\d+/i.test(combined));
+    } else {
+      ok = isBare || fs.existsSync(cmd);
+    }
+  } catch {
+    ok = false;
+  }
+  pythonAvailCache.set(cmd, ok);
+  return ok;
 }
 const RUNTIME_PYTHON = resolveRuntimePython();
 const BRIDGE_LOG_DIR = path.join(os.homedir(), ".spacedive");
@@ -283,6 +352,9 @@ function syncScreenCaptureAffinity() {
   if (popoverWin && !popoverWin.isDestroyed()) {
     win32.setWindowCaptureExcluded(popoverWin, exclude);
     applyPopoverHardening(popoverWin);
+  }
+  if (providersWin && !providersWin.isDestroyed()) {
+    win32.setWindowCaptureExcluded(providersWin, exclude);
   }
 }
 
@@ -950,7 +1022,7 @@ function flushParkedAgyWindow(reMinimize = true) {
 
 let appConfig = {
   defaultMode: "drive",
-  modelProvider: "google-oauth:gemini-4-hydrogen-low",
+  modelProvider: getDefaultModelProvider(),
   voiceReplyTts: true,
   voicePreset: "gemini:Zephyr",
   speedLevel: 3,
@@ -973,8 +1045,20 @@ let settingsNeedUpgradeSave = false;
 
 function loadPersistedSettings() {
   try {
-    if (!fs.existsSync(SETTINGS_PATH)) return;
-    const raw = JSON.parse(fs.readFileSync(SETTINGS_PATH, "utf8"));
+    let sourcePath = SETTINGS_PATH;
+    if (!fs.existsSync(SETTINGS_PATH)) {
+      if (fs.existsSync(LEGACY_SETTINGS_PATH)) {
+        sourcePath = LEGACY_SETTINGS_PATH;
+        settingsNeedUpgradeSave = true;
+      } else {
+        const tomlProv = readProviderFromConfigToml();
+        if (tomlProv) {
+          appConfig.modelProvider = tomlProv;
+        }
+        return;
+      }
+    }
+    const raw = JSON.parse(fs.readFileSync(sourcePath, "utf8"));
     if (!raw || typeof raw !== "object") return;
     if (typeof raw.defaultMode === "string" && VALID_MODES.includes(raw.defaultMode)) {
       appConfig.defaultMode = raw.defaultMode;
@@ -1014,9 +1098,10 @@ function loadPersistedSettings() {
 function savePersistedSettings() {
   if (isVerifyRun) return;
   try {
+    fs.mkdirSync(SPACEDIVE_CFG_DIR, { recursive: true });
     const payload = {
       defaultMode: normalizeMode(appConfig.defaultMode, "drive"),
-      modelProvider: appConfig.modelProvider || "google-oauth:gemini-4-hydrogen-low",
+      modelProvider: appConfig.modelProvider || getDefaultModelProvider(),
       speedLevel: appConfig.speedLevel,
       mascotColor: appConfig.mascotColor,
       mascotSkin: appConfig.mascotSkin,
@@ -1395,11 +1480,12 @@ function startPythonSessionBridge() {
   const initialMode = normalizeMode(appConfig.defaultMode, "drive");
   appendBridgeLog(`[spacedive] spawning python session bridge (mode=${initialMode})`);
 
-  bridgeProc = spawn(RUNTIME_PYTHON, ["-B", BRIDGE_PY, "--mode", initialMode], {
+  const thisProc = spawn(RUNTIME_PYTHON, ["-B", BRIDGE_PY, "--mode", initialMode], {
     windowsHide: true,
     stdio: ["pipe", "pipe", "pipe"],
     env: { ...process.env, SPACEDIVE_DEFAULT_MODE: initialMode },
   });
+  bridgeProc = thisProc;
   win32.assignProcessToJob(bridgeProc);
 
   let stdoutBuf = "";
@@ -1436,6 +1522,8 @@ function startPythonSessionBridge() {
   });
 
   bridgeProc.on("exit", (code, signal) => {
+    if (bridgeProc !== thisProc) return;
+    bridgeProc = null;
     bridgeTaskActive = false;
     unregisterConfirmEnterShortcut();
     clearNativePipTarget();
@@ -1447,10 +1535,37 @@ function startPythonSessionBridge() {
       appendBridgeLog(`[spacedive] bridge exited (code=${code}, signal=${signal || "none"}); restarting in 2s`);
       broadcastEvent({ ui: "disconnected" });
       setTimeout(() => {
-        if (!isQuitting) startPythonSessionBridge();
+        if (!isQuitting && !bridgeProc) startPythonSessionBridge();
       }, 2000);
     }
   });
+}
+
+function restartPythonSessionBridge(reason = "config update") {
+  if (isQuitting || isVerifyRun) return;
+  const oldProc = bridgeProc;
+  bridgeProc = null;
+  bridgeTaskActive = false;
+  unregisterConfirmEnterShortcut();
+  clearNativePipTarget();
+  appendBridgeLog(`[spacedive] restarting python session bridge (${reason})`);
+  if (oldProc && !oldProc.killed) {
+    try {
+      if (oldProc.stdin && !oldProc.stdin.destroyed) {
+        oldProc.stdin.write(JSON.stringify({ op: "quit" }) + "\n");
+        oldProc.stdin.end();
+      }
+    } catch {}
+    const killTimer = setTimeout(() => {
+      try {
+        if (!oldProc.killed) oldProc.kill();
+      } catch {}
+    }, 300);
+    if (killTimer && typeof killTimer.unref === "function") killTimer.unref();
+  }
+  setTimeout(() => {
+    if (!isQuitting && !bridgeProc) startPythonSessionBridge();
+  }, 350);
 }
 
 function handleBridgeMessage(msg) {
@@ -1603,6 +1718,21 @@ function handleBridgeMessage(msg) {
   broadcastEvent(msg);
 }
 
+function hardenWebContentsNavigation(wc) {
+  if (!wc) return;
+  if (typeof wc.setWindowOpenHandler === "function") {
+    wc.setWindowOpenHandler(() => ({ action: "deny" }));
+  }
+  if (typeof wc.on === "function") {
+    wc.on("will-navigate", (ev, targetUrl) => {
+      const u = String(targetUrl || "");
+      if (!u.startsWith("file://")) {
+        ev.preventDefault();
+      }
+    });
+  }
+}
+
 function createOverlayWindow() {
   const initialDisp = getActiveOverlayDisplay();
   const vb = getOverlayDipBounds(initialDisp);
@@ -1630,9 +1760,11 @@ function createOverlayWindow() {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
       backgroundThrottling: false,
     },
   });
+  hardenWebContentsNavigation(overlayWin.webContents);
 
   overlayWin.setMenuBarVisibility(false);
   overlayWin.setAlwaysOnTop(true, "screen-saver", 0);
@@ -1712,8 +1844,10 @@ function createPopoverWindow() {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
   });
+  hardenWebContentsNavigation(popoverWin.webContents);
 
   popoverWin.setMenuBarVisibility(false);
   popoverWin.setAlwaysOnTop(true, "screen-saver", 1);
@@ -2486,7 +2620,7 @@ function submitTtsRequest(seq, text, voice) {
   }
 }
 
-function quitSpacedive() {
+function quitSpacedive(fromWillQuit = false) {
   if (isQuitting) return;
   isQuitting = true;
   if (cursorTimer) {
@@ -2500,10 +2634,14 @@ function quitSpacedive() {
   try {
     globalShortcut.unregisterAll();
   } catch {}
-  sendToBridge({ op: "quit" });
-  if (bridgeProc && !bridgeProc.killed) {
+  const bp = bridgeProc;
+  bridgeProc = null;
+  if (bp && !bp.killed) {
     try {
-      bridgeProc.kill();
+      if (bp.stdin && !bp.stdin.destroyed) {
+        bp.stdin.write(JSON.stringify({ op: "quit" }) + "\n");
+        bp.stdin.end();
+      }
     } catch {}
   }
   clearVoiceSttIdleReapTimer();
@@ -2531,7 +2669,22 @@ function quitSpacedive() {
     tray.destroy();
     tray = null;
   }
-  app.quit();
+  if (fromWillQuit) {
+    if (bp && !bp.killed) {
+      try { bp.kill(); } catch {}
+    }
+    return;
+  }
+  if (bp && !bp.killed) {
+    setTimeout(() => {
+      try {
+        if (!bp.killed) bp.kill();
+      } catch {}
+      app.quit();
+    }, 300);
+  } else {
+    app.quit();
+  }
 }
 
 ipcMain.on("spacedive:overlay-hit", (_ev, payload) => {
@@ -2876,9 +3029,32 @@ function loadVaultSecretsIntoEnv() {
   if (oai) {
     process.env.OPENAI_API_KEY = oai;
     process.env.OMNIAI_API_KEY = oai;
+    delete process.env.SPACEDIVE_OPENAI_CLEARED;
+  } else if (vault.openaiCleared === true) {
+    delete process.env.OPENAI_API_KEY;
+    delete process.env.OMNIAI_API_KEY;
+    process.env.SPACEDIVE_OPENAI_CLEARED = "1";
   }
-  if (baseUrl) {
+  if (baseUrl && isValidOpenaiBaseUrl(baseUrl)) {
     process.env.OPENAI_BASE_URL = baseUrl;
+  }
+}
+
+function isValidOpenaiBaseUrl(raw) {
+  const u = String(raw || "").trim();
+  if (!u) return true;
+  try {
+    const parsed = new URL(u);
+    if (parsed.protocol === "https:") return true;
+    if (
+      parsed.protocol === "http:" &&
+      (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "::1")
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
   }
 }
 
@@ -2886,6 +3062,14 @@ function saveVaultSecrets(patch) {
   fs.mkdirSync(SPACEDIVE_CFG_DIR, { recursive: true });
   const vault = readVaultSecretsRaw();
   let ttsKeyChanged = false;
+  let bridgeEnvChanged = false;
+
+  if (typeof patch.openaiBaseUrl === "string") {
+    const u = patch.openaiBaseUrl.trim();
+    if (u && !isValidOpenaiBaseUrl(u)) {
+      throw new Error("Base URL must use https:// or http://localhost / http://127.0.0.1");
+    }
+  }
 
   if (patch.clearGemini) {
     delete vault.geminiApiKey;
@@ -2894,6 +3078,7 @@ function saveVaultSecrets(patch) {
     delete process.env.SPACEDIVE_TTS_API_KEY;
     process.env.SPACEDIVE_GEMINI_CLEARED = "1";
     ttsKeyChanged = true;
+    bridgeEnvChanged = true;
   } else if (typeof patch.geminiApiKey === "string" && patch.geminiApiKey.trim()) {
     const val = patch.geminiApiKey.trim();
     vault.geminiApiKey = encryptVaultField(val);
@@ -2902,27 +3087,38 @@ function saveVaultSecrets(patch) {
     process.env.SPACEDIVE_TTS_API_KEY = val;
     delete process.env.SPACEDIVE_GEMINI_CLEARED;
     ttsKeyChanged = true;
+    bridgeEnvChanged = true;
   }
 
   if (patch.clearOpenai) {
     delete vault.openaiApiKey;
+    vault.openaiCleared = true;
     delete process.env.OPENAI_API_KEY;
     delete process.env.OMNIAI_API_KEY;
+    process.env.SPACEDIVE_OPENAI_CLEARED = "1";
+    bridgeEnvChanged = true;
   } else if (typeof patch.openaiApiKey === "string" && patch.openaiApiKey.trim()) {
     const val = patch.openaiApiKey.trim();
     vault.openaiApiKey = encryptVaultField(val);
+    delete vault.openaiCleared;
     process.env.OPENAI_API_KEY = val;
     process.env.OMNIAI_API_KEY = val;
+    delete process.env.SPACEDIVE_OPENAI_CLEARED;
+    bridgeEnvChanged = true;
   }
 
   if (typeof patch.openaiBaseUrl === "string") {
     const u = patch.openaiBaseUrl.trim();
+    const prevUrl = typeof vault.openaiBaseUrl === "string" ? vault.openaiBaseUrl.trim() : "";
     if (u) {
       vault.openaiBaseUrl = u;
       process.env.OPENAI_BASE_URL = u;
     } else {
       delete vault.openaiBaseUrl;
       delete process.env.OPENAI_BASE_URL;
+    }
+    if (u !== prevUrl) {
+      bridgeEnvChanged = true;
     }
   }
 
@@ -2947,7 +3143,13 @@ function saveVaultSecrets(patch) {
         oldStt.kill();
       } catch {}
     }
+  }
+
+  if (bridgeEnvChanged) {
     broadcastConfig();
+    if (bridgeProc && !bridgeProc.killed) {
+      restartPythonSessionBridge("vault API keys updated");
+    }
   }
 }
 
@@ -3105,13 +3307,17 @@ function openProvidersWindow() {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
   });
+  hardenWebContentsNavigation(providersWin.webContents);
 
   providersWin.setMenuBarVisibility(false);
+  win32.setWindowCaptureExcluded(providersWin, shouldExcludeFromCapture());
   providersWin.loadFile(path.join(__dirname, "providers.html"));
   providersWin.once("ready-to-show", () => {
     if (providersWin && !providersWin.isDestroyed()) {
+      win32.setWindowCaptureExcluded(providersWin, shouldExcludeFromCapture());
       providersWin.show();
       providersWin.focus();
     }
@@ -3132,10 +3338,10 @@ ipcMain.handle("spacedive:providers-op", async (_ev, msg) => {
       case "login_oauth": {
         const agyBin = resolveAgyBinaryPath();
         if (!agyBin) {
-          return { ok: false, error: "Antigravity CLI (agy) belum terpasang di komputer ini." };
+          return { ok: false, error: "Antigravity CLI (agy) is not installed on this PC." };
         }
-        // Spawn agy login in a clean visible interactive terminal window so the user completes OAuth in browser
-        spawn("powershell.exe", ["-NoProfile", "-Command", `& '${agyBin}' login`], {
+        // Spawn agy login directly with argument array (zero shell interpolation / injection risk)
+        spawn(agyBin, ["login"], {
           detached: true,
           stdio: "ignore",
           windowsHide: false,
@@ -3147,12 +3353,16 @@ ipcMain.handle("spacedive:providers-op", async (_ev, msg) => {
         return { ok: true, data: await getProvidersSnapshot(false) };
       case "add_custom_model": {
         const vendor = String(msg.vendor || "gemini").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
-        const modelId = String(msg.modelId || "").trim();
-        if (!vendor || !modelId) {
-          return { ok: false, error: "Provider dan Model ID wajib diisi." };
+        const rawModelId = String(msg.modelId || "").trim().replace(/[\r\n\t"\\]/g, "");
+        if (!vendor || !rawModelId) {
+          return { ok: false, error: "Provider and Model ID are required." };
         }
-        const spec = modelId.includes(":") ? modelId : `${vendor}:${modelId}`;
-        const name = String(msg.name || "").trim() || modelId;
+        const candidateSpec = rawModelId.includes(":") ? rawModelId : `${vendor}:${rawModelId}`;
+        const spec = sanitizeTomlModelSpec(candidateSpec);
+        if (!spec) {
+          return { ok: false, error: "Model ID contains invalid characters." };
+        }
+        const name = String(msg.name || "").trim().slice(0, 80) || rawModelId;
         const filtered = cachedCustomModels.filter((m) => m.spec.toLowerCase() !== spec.toLowerCase());
         filtered.push({ spec, name, vendor: spec.split(":")[0] });
         saveCustomModelsToDisk(filtered);
@@ -3165,7 +3375,7 @@ ipcMain.handle("spacedive:providers-op", async (_ev, msg) => {
         return { ok: true, data: await getProvidersSnapshot(false) };
       }
       case "select_model": {
-        const spec = String(msg.spec || "").trim();
+        const spec = sanitizeTomlModelSpec(msg.spec);
         if (spec) {
           appConfig.modelProvider = spec;
           syncModelToConfigToml(spec);
@@ -3177,8 +3387,13 @@ ipcMain.handle("spacedive:providers-op", async (_ev, msg) => {
         return { ok: true, data: await getProvidersSnapshot(false) };
       }
       case "open_external": {
-        const url = String(msg.url || "").trim();
-        if (url.startsWith("https://")) shell.openExternal(url);
+        const rawUrl = String(msg.url || "").trim();
+        try {
+          const parsed = new URL(rawUrl);
+          if (parsed.protocol === "https:" && OPEN_EXTERNAL_ALLOWLIST.has(parsed.hostname.toLowerCase())) {
+            shell.openExternal(parsed.toString());
+          }
+        } catch {}
         return { ok: true };
       }
       case "close_window":
@@ -3221,6 +3436,7 @@ app.on("second-instance", (_ev, cmdLine, _workingDir, additionalData) => {
 app.whenReady().then(() => {
   win32.ensureKillOnCloseJob();
   loadVaultSecretsIntoEnv();
+  ensureDefaultConfigToml(appConfig.modelProvider);
   loadCustomModelsFromDisk();
   if (session && session.defaultSession && typeof session.defaultSession.setPermissionRequestHandler === "function") {
     session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
@@ -3315,10 +3531,10 @@ app.whenReady().then(() => {
   }
 });
 
+app.on("before-quit", () => {
+  quitSpacedive(true);
+});
+
 app.on("will-quit", () => {
-  abortRecordingOnShutdown();
-  unregisterConfirmEnterShortcut();
-  try {
-    globalShortcut.unregisterAll();
-  } catch {}
+  quitSpacedive(true);
 });

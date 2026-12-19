@@ -32,12 +32,33 @@ import wave
 GEMINI_HOST = "generativelanguage.googleapis.com"
 GEMINI_TTS_MODEL = os.environ.get("SPACEDIVE_GEMINI_TTS_MODEL", "gemini-2.5-flash-preview-tts").strip() or "gemini-2.5-flash-preview-tts"
 DEFAULT_FALLBACK_EDGE_VOICE = "en-US-AvaMultilingualNeural"
+DEFAULT_FALLBACK_EDGE_VOICE_ID = "id-ID-GadisNeural"
 EDGE_TTS_TIMEOUT_S = 12.0
+GEMINI_429_COOLDOWN_S = 60.0
 MAX_TTS_CHARS = 420
 
 _MIME_RATE_RE = re.compile(r"(?:^|;)\s*rate\s*=\s*(\d+)", re.IGNORECASE)
+_ID_HINT_RE = re.compile(
+    r"\b(?:sudah|belum|tidak|bisa|akan|sedang|selesai|dibuka|ditutup|diputar|halo|hai|siap|"
+    r"maaf|tolong|silakan|terima\s+kasih|ya|nih|dong|banget|lagi|kalau|untuk|dengan|yang|dari|"
+    r"pada|dalam|sekarang|tugasnya|layar|suara|volume|aplikasi|jendela)\b",
+    re.IGNORECASE,
+)
 _HTTP_LOCK = threading.Lock()
 _HTTP_CONN: http.client.HTTPSConnection | None = None
+_GEMINI_COOLDOWN_UNTIL: float = 0.0
+_EDGE_TTS_MISSING: bool = False
+
+
+class _GeminiRateLimitError(RuntimeError):
+    """Raised when Gemini TTS returns HTTP 429 so we trip the 60s circuit-breaker."""
+
+
+def _pick_edge_fallback_voice(text: str) -> str:
+    """Select Indonesian neural voice for Indonesian replies, else multilingual English."""
+    if _ID_HINT_RE.search(text or ""):
+        return DEFAULT_FALLBACK_EDGE_VOICE_ID
+    return DEFAULT_FALLBACK_EDGE_VOICE
 
 
 def _log_err(msg: str) -> None:
@@ -196,6 +217,9 @@ def _synth_gemini_sync(text: str, voice_name: str, api_key: str) -> tuple[str, b
     }
     path = f"/v1beta/models/{GEMINI_TTS_MODEL}:generateContent"
     status, body = _gemini_post_json(path, json.dumps(payload).encode("utf-8"), api_key, timeout=22.0)
+    if status == 429:
+        snippet = body.decode("utf-8", errors="replace")[:180].replace("\n", " ")
+        raise _GeminiRateLimitError(f"Gemini TTS HTTP 429 (rate-limited): {snippet}")
     if status != 200:
         snippet = body.decode("utf-8", errors="replace")[:220].replace("\n", " ")
         raise RuntimeError(f"Gemini TTS HTTP {status}: {snippet}")
@@ -217,7 +241,14 @@ def _synth_gemini_sync(text: str, voice_name: str, api_key: str) -> tuple[str, b
 
 
 async def _synth_edge_async(text: str, edge_voice: str) -> tuple[str, bytes]:
-    import edge_tts
+    global _EDGE_TTS_MISSING
+    if _EDGE_TTS_MISSING:
+        raise RuntimeError("edge_tts package not installed (install via `pip install edge-tts`)")
+    try:
+        import edge_tts
+    except ImportError as exc:
+        _EDGE_TTS_MISSING = True
+        raise RuntimeError("edge_tts package not installed (install via `pip install edge-tts`)") from exc
 
     async def _run() -> bytes:
         comm = edge_tts.Communicate(text, voice=edge_voice)
@@ -234,29 +265,40 @@ async def _synth_edge_async(text: str, edge_voice: str) -> tuple[str, bytes]:
 
 
 async def synthesize(text: str, voice_spec: str) -> tuple[str, bytes, str]:
+    global _GEMINI_COOLDOWN_UNTIL
     spec = (voice_spec or "gemini:Zephyr").strip()
     kind, _, name = spec.partition(":")
     kind = kind.lower().strip()
     name = name.strip()
+    fb_edge_voice = _pick_edge_fallback_voice(text)
 
     if kind == "gemini":
         vname = name or "Zephyr"
         api_key = _read_api_key()
-        try:
-            mime, raw = await asyncio.to_thread(_synth_gemini_sync, text, vname, api_key)
-            return mime, raw, f"gemini:{vname}"
-        except Exception as exc:
-            _log_err(f"Gemini TTS failed ({exc}); falling back to Edge TTS ({DEFAULT_FALLBACK_EDGE_VOICE})")
-            mime, raw = await _synth_edge_async(text, DEFAULT_FALLBACK_EDGE_VOICE)
-            return mime, raw, f"edge:{DEFAULT_FALLBACK_EDGE_VOICE}"
+        now = time.monotonic()
+        if api_key and now >= _GEMINI_COOLDOWN_UNTIL:
+            try:
+                mime, raw = await asyncio.to_thread(_synth_gemini_sync, text, vname, api_key)
+                return mime, raw, f"gemini:{vname}"
+            except _GeminiRateLimitError as exc:
+                _GEMINI_COOLDOWN_UNTIL = time.monotonic() + GEMINI_429_COOLDOWN_S
+                _log_err(f"{exc}; tripped {GEMINI_429_COOLDOWN_S:.0f}s cooldown -> fallback Edge ({fb_edge_voice})")
+            except Exception as exc:
+                _log_err(f"Gemini TTS failed ({exc}); falling back to Edge TTS ({fb_edge_voice})")
+        elif now < _GEMINI_COOLDOWN_UNTIL:
+            rem = round(_GEMINI_COOLDOWN_UNTIL - now, 1)
+            _log_err(f"Gemini TTS in 429 cooldown ({rem}s remaining); routing directly to Edge ({fb_edge_voice})")
+
+        mime, raw = await _synth_edge_async(text, fb_edge_voice)
+        return mime, raw, f"edge:{fb_edge_voice}"
 
     if kind == "edge":
-        ename = name or DEFAULT_FALLBACK_EDGE_VOICE
+        ename = name or fb_edge_voice
         mime, raw = await _synth_edge_async(text, ename)
         return mime, raw, f"edge:{ename}"
 
-    mime, raw = await _synth_edge_async(text, DEFAULT_FALLBACK_EDGE_VOICE)
-    return mime, raw, f"edge:{DEFAULT_FALLBACK_EDGE_VOICE}"
+    mime, raw = await _synth_edge_async(text, fb_edge_voice)
+    return mime, raw, f"edge:{fb_edge_voice}"
 
 
 async def main_async() -> int:

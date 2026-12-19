@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss: http://127.0.0.1:* http://localhost:*; media-src 'self' blob: data:; worker-src 'self' blob:;" />
   <title>Spacedive Overlay</title>
   <style>
     @font-face {
@@ -216,7 +217,6 @@
       transition:
         opacity 180ms var(--ease-out),
         transform 180ms var(--ease-out);
-      will-change: transform, opacity;
     }
     #osToastPill.visible {
       opacity: 1;
@@ -353,7 +353,6 @@
       transform-origin: left center;
       transform: scaleX(0);
       transition: transform 140ms var(--ease-out);
-      will-change: transform;
       pointer-events: none;
     }
     #osToastPill.is-warm .os-toast-meter-fill {
@@ -378,7 +377,6 @@
       transform: translate3d(-50%, 5px, 0) scale(0.96);
       pointer-events: none;
       transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out);
-      will-change: transform, opacity;
     }
     #hudPill.visible {
       opacity: 1;
@@ -443,7 +441,6 @@
       transform: translateY(4px) scale(0.96);
       pointer-events: none;
       transition: opacity 150ms var(--ease-out), transform 150ms var(--ease-out);
-      will-change: transform, opacity;
     }
     #confirmPill.visible {
       opacity: 1;
@@ -589,7 +586,6 @@
       transform: translateY(-4px) scale(0.96);
       transform-origin: top center;
       pointer-events: none;
-      will-change: transform, opacity;
       transition:
         opacity 180ms cubic-bezier(0.23, 1, 0.32, 1),
         transform 180ms cubic-bezier(0.23, 1, 0.32, 1);
@@ -697,7 +693,6 @@
       background: currentColor;
       opacity: 0.34;
       transform: scale(0.76);
-      will-change: transform, opacity;
       animation: aliceThinkingWave 1.16s cubic-bezier(0.37, 0, 0.63, 1) infinite;
     }
     .alice-thinking-dot:nth-child(2) {

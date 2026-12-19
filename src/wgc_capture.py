@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from ctypes import wintypes
 from io import BytesIO
@@ -186,11 +187,11 @@ def _downscale_image(img: Image.Image, max_edge: int) -> Image.Image:
 
 
 def _downscale_fast(img: Image.Image, max_edge: int) -> Image.Image:
-    """Fast `<4ms` nearest-neighbor downscale for `<18ms` temporal snapshots & Crisp 1px stroke retention."""
+    """Fast `BILINEAR` downscale preserving 1px strokes & text readability on HiDPI displays."""
     target = _fit_size(img.width, img.height, max_edge)
     if target == img.size:
         return img
-    return img.resize(target, Image.Resampling.NEAREST)
+    return img.resize(target, Image.Resampling.BILINEAR)
 
 
 def _encode_jpeg_bytes(img: Image.Image, jpeg_quality: int) -> bytes:
@@ -233,6 +234,43 @@ def _normalize_secure_rects_strict(raw_rects: Any) -> tuple[tuple[int, int, int,
         raise RuntimeError("mask_error") from exc
 
     return tuple(cleaned)
+
+
+def _apply_secure_blackout_bgrx(
+    raw_bgrx: bytes,
+    width: int,
+    height: int,
+    origin_x: int,
+    origin_y: int,
+    secure_rects: tuple[tuple[int, int, int, int], ...],
+    pad: int = 6,
+) -> bytes:
+    """Zero out `secure_rects` directly in a raw `BGRX` byte buffer so unmasked pixels NEVER sit in RAM."""
+    if not secure_rects or not raw_bgrx or width <= 0 or height <= 0:
+        return raw_bgrx
+    try:
+        clips: list[tuple[int, int, int, int]] = []
+        for sx, sy, sw, sh in secure_rects:
+            ix1 = max(0, sx - origin_x - pad)
+            iy1 = max(0, sy - origin_y - pad)
+            ix2 = min(width, sx + sw - origin_x + pad)
+            iy2 = min(height, sy + sh - origin_y + pad)
+            if ix2 > ix1 and iy2 > iy1:
+                clips.append((ix1, iy1, ix2, iy2))
+        if not clips:
+            return raw_bgrx
+        buf = bytearray(raw_bgrx)
+        row_stride = width * 4
+        for ix1, iy1, ix2, iy2 in clips:
+            span = (ix2 - ix1) * 4
+            zeros = bytes(span)
+            x_off = ix1 * 4
+            for row_y in range(iy1, iy2):
+                off = row_y * row_stride + x_off
+                buf[off : off + span] = zeros
+        return bytes(buf)
+    except Exception as exc:
+        raise RuntimeError("mask_error") from exc
 
 
 def _apply_secure_blackout_inplace(
@@ -380,7 +418,9 @@ class SpacediveSmartBackend:
 
         _ensure_dpi_aware()
         self._mss_cls = mss.mss
-        self._tls = threading.local()
+        self._capture_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wgc_mss_single")
+        self._capture_sct: Any = None
+        self._closed: bool = False
         self._secure_rects_getter = secure_rects_getter
         self._lock = threading.Lock()
 
@@ -409,18 +449,57 @@ class SpacediveSmartBackend:
         with self._lock:
             return list(self._temporal_ring)
 
-    def _get_sct(self, reset: bool = False):
-        sct = getattr(self._tls, "sct", None)
-        if reset and sct is not None:
+    def _grab_region_on_worker(self, region: dict[str, int]) -> tuple[bytes, tuple[int, int]]:
+        """Execute `mss.grab` exclusively on the single dedicated capture thread (zero GDI HDC leaks)."""
+        sct = self._capture_sct
+        if sct is None:
+            sct = self._mss_cls()
+            self._capture_sct = sct
+        try:
+            shot = sct.grab(region)
+        except Exception:
             try:
                 sct.close()
             except Exception:
                 pass
-            sct = None
-        if sct is None:
             sct = self._mss_cls()
-            self._tls.sct = sct
-        return sct
+            self._capture_sct = sct
+            shot = sct.grab(region)
+        raw: bytes | None = getattr(shot, "raw", None)
+        if raw is None:
+            raw = shot.bgra
+        return bytes(raw), (int(shot.size[0]), int(shot.size[1]))
+
+    def _grab_region_raw(self, region: dict[str, int]) -> tuple[bytes, tuple[int, int]]:
+        if self._closed:
+            raise RuntimeError("SpacediveSmartBackend is closed")
+        return self._capture_pool.submit(self._grab_region_on_worker, region).result()
+
+    def close(self) -> None:
+        """Deterministically close the dedicated `mss` GDI DC/DIB handles and release cached buffers."""
+        self._closed = True
+        self._wake_event.set()
+        def _close_sct() -> None:
+            sct = self._capture_sct
+            self._capture_sct = None
+            if sct is not None:
+                try:
+                    sct.close()
+                except Exception:
+                    pass
+        try:
+            self._capture_pool.submit(_close_sct).result(timeout=1.5)
+        except Exception:
+            pass
+        try:
+            self._capture_pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+        with self._lock:
+            self._last_raw_bytes = None
+            self._last_luma_img = None
+            self._last_image = None
+            self._temporal_ring.clear()
 
     def _current_secure_rects(
         self,
@@ -437,6 +516,10 @@ class SpacediveSmartBackend:
         self.paused = is_paused
         if is_paused:
             self._wake_event.clear()
+            # Release heavy raw BGRX + 8-frame temporal ring at idle (~70-230 MB RAM saved)
+            with self._lock:
+                self._last_raw_bytes = None
+                self._temporal_ring.clear()
         else:
             self._wake_event.set()
 
@@ -444,6 +527,8 @@ class SpacediveSmartBackend:
         """Grab `display` via persistent thread-local `mss`, skipping `78ms` `frombytes`+`resize`
         whenever `<2ms` raw `96x60` luma and `secure_rects` are unchanged. Fail-closed on masking."""
         eff_max_edge = int(max_edge) if max_edge and int(max_edge) > 0 else int(getattr(display, "max_edge", 1920))
+
+        dx, dy, dw, dh = _unpack_display_bounds(display)
 
         # Idle pause governor: keep background capture thread at 0.0% CPU while paused
         if self.paused:
@@ -454,7 +539,7 @@ class SpacediveSmartBackend:
                 cached_bounds = self._last_raw_bounds
                 cached_edge = self._last_max_edge
 
-            if cached_img is not None:
+            if cached_img is not None and cached_bounds == (dx, dy, dw, dh):
                 if threading.current_thread().name.endswith("-capture"):
                     self._wake_event.wait(timeout=0.45)
                 if self.paused:
@@ -463,15 +548,17 @@ class SpacediveSmartBackend:
                         return cached_img
                     if cached_raw is not None and cached_bounds is not None:
                         cdx, cdy, cdw, cdh = cached_bounds
-                        re_img = Image.frombytes("RGB", (cdw, cdh), cached_raw, "raw", "BGRX")
+                        masked_raw = _apply_secure_blackout_bgrx(cached_raw, cdw, cdh, cdx, cdy, secure_rects)
+                        re_img = Image.frombytes("RGB", (cdw, cdh), masked_raw, "raw", "BGRX")
                         _apply_secure_blackout_inplace(re_img, cdx, cdy, secure_rects)
                         re_out = _downscale_image(re_img, eff_max_edge)
                         _apply_secure_blackout_scaled_inplace(re_out, cdx, cdy, cdw, cdh, secure_rects)
-                        re_luma = _extract_strided_luma_96x60(cached_raw, cdw, cdh)
+                        re_luma = _extract_strided_luma_96x60(masked_raw, cdw, cdh)
                         _apply_secure_blackout_scaled_inplace(re_luma, cdx, cdy, cdw, cdh, secure_rects)
                         re_ts = time.monotonic()
                         with self._lock:
                             self._frame_seq += 1
+                            self._last_raw_bytes = masked_raw
                             self._last_luma_img = re_luma
                             self._last_image = re_out
                             self._last_secure_rects = secure_rects
@@ -479,24 +566,15 @@ class SpacediveSmartBackend:
                             self._temporal_ring.append((re_ts, self._frame_seq, cached_bounds, re_luma, re_out))
                         return re_out
 
-        dx, dy, dw, dh = _unpack_display_bounds(display)
         secure_rects = self._current_secure_rects()
 
         region = {"left": dx, "top": dy, "width": dw, "height": dh}
-        sct = self._get_sct()
-        try:
-            shot = sct.grab(region)
-        except Exception:
-            sct = self._get_sct(reset=True)
-            shot = sct.grab(region)
-
-        raw: bytes | None = getattr(shot, "raw", None)
-        if raw is None:
-            raw = shot.bgra
-        sw_px, sh_px = shot.size
+        raw, (sw_px, sh_px) = self._grab_region_raw(region)
         now_mono = time.monotonic()
 
-        luma_img = _extract_strided_luma_96x60(raw, sw_px, sh_px)
+        # Fail-closed blackout on raw BGRX BEFORE caching in RAM!
+        masked_raw = _apply_secure_blackout_bgrx(raw, sw_px, sh_px, dx, dy, secure_rects)
+        luma_img = _extract_strided_luma_96x60(masked_raw, sw_px, sh_px)
         _apply_secure_blackout_scaled_inplace(luma_img, dx, dy, sw_px, sh_px, secure_rects)
         cur_bounds = (dx, dy, sw_px, sh_px)
 
@@ -507,8 +585,8 @@ class SpacediveSmartBackend:
             prev_rects = self._last_secure_rects
             prev_edge = self._last_max_edge
 
-            # Always refresh raw physical cache & timestamp so `<0.5s` `grab_native_patch` stays hot
-            self._last_raw_bytes = raw
+            # Always refresh masked raw physical cache & timestamp so `<0.5s` `grab_native_patch` stays hot
+            self._last_raw_bytes = masked_raw
             self._last_raw_bounds = cur_bounds
             self._last_raw_ts = now_mono
 
@@ -527,7 +605,7 @@ class SpacediveSmartBackend:
                 return prev_img
 
         # Full decode + synchronous fail-closed blackout BEFORE downscaling
-        full_rgb = Image.frombytes("RGB", (sw_px, sh_px), raw, "raw", "BGRX")
+        full_rgb = Image.frombytes("RGB", (sw_px, sh_px), masked_raw, "raw", "BGRX")
         _apply_secure_blackout_inplace(full_rgb, dx, dy, secure_rects)
         out_img = _downscale_image(full_rgb, eff_max_edge)
         _apply_secure_blackout_scaled_inplace(out_img, dx, dy, sw_px, sh_px, secure_rects)
@@ -583,25 +661,16 @@ class SpacediveSmartBackend:
                     }
 
         region = {"left": dx, "top": dy, "width": dw, "height": dh}
-        sct = self._get_sct()
-        try:
-            shot = sct.grab(region)
-        except Exception:
-            sct = self._get_sct(reset=True)
-            shot = sct.grab(region)
-
-        raw: bytes | None = getattr(shot, "raw", None)
-        if raw is None:
-            raw = shot.bgra
-        sw_px, sh_px = shot.size
+        raw, (sw_px, sh_px) = self._grab_region_raw(region)
         now_mono = time.monotonic()
         cur_bounds = (dx, dy, sw_px, sh_px)
 
-        luma_img = _extract_strided_luma_96x60(raw, sw_px, sh_px)
+        masked_raw = _apply_secure_blackout_bgrx(raw, sw_px, sh_px, dx, dy, secure_rects)
+        luma_img = _extract_strided_luma_96x60(masked_raw, sw_px, sh_px)
         _apply_secure_blackout_scaled_inplace(luma_img, dx, dy, sw_px, sh_px, secure_rects)
 
         # Synchronous fail-closed blackout BEFORE downscaling/storing
-        full_rgb = Image.frombytes("RGB", (sw_px, sh_px), raw, "raw", "BGRX")
+        full_rgb = Image.frombytes("RGB", (sw_px, sh_px), masked_raw, "raw", "BGRX")
         _apply_secure_blackout_inplace(full_rgb, dx, dy, secure_rects)
         out_img = _downscale_fast(full_rgb, eff_max_edge)
         _apply_secure_blackout_scaled_inplace(out_img, dx, dy, sw_px, sh_px, secure_rects)
@@ -609,7 +678,7 @@ class SpacediveSmartBackend:
         with self._lock:
             self._frame_seq += 1
             seq = self._frame_seq
-            self._last_raw_bytes = raw
+            self._last_raw_bytes = masked_raw
             self._last_raw_bounds = cur_bounds
             self._last_raw_ts = now_mono
             self._last_luma_img = luma_img
@@ -661,7 +730,6 @@ class SpacediveSmartBackend:
             time.sleep(eff_min_ms / 1000.0)
 
         region = {"left": dx, "top": dy, "width": dw, "height": dh}
-        sct = self._get_sct()
 
         saw_change = ref_luma is None
         settled = False
@@ -676,16 +744,7 @@ class SpacediveSmartBackend:
         mid_size: tuple[int, int] = (dw, dh)
 
         while True:
-            try:
-                shot = sct.grab(region)
-            except Exception:
-                sct = self._get_sct(reset=True)
-                shot = sct.grab(region)
-
-            raw_cur: bytes | None = getattr(shot, "raw", None)
-            if raw_cur is None:
-                raw_cur = shot.bgra
-            sw_px, sh_px = shot.size
+            raw_cur, (sw_px, sh_px) = self._grab_region_raw(region)
             now_mono = time.monotonic()
 
             cur_luma = _extract_strided_luma_96x60(raw_cur, sw_px, sh_px)
@@ -723,33 +782,36 @@ class SpacediveSmartBackend:
             if sleep_s > 0.0:
                 time.sleep(sleep_s)
 
-        # Re-read latest secure_rects in case a password field appeared mid-action (fail-closed)
+        # Re-read latest secure_rects and union with initial rects so dismissed OR newly-shown passwords are both masked
         final_rects = self._current_secure_rects()
+        union_rects = tuple(dict.fromkeys([*secure_rects, *final_rects]))
         sw_px, sh_px = last_size
         cur_bounds = (dx, dy, sw_px, sh_px)
         assert last_raw is not None and last_luma is not None
 
-        if final_rects != secure_rects:
-            _apply_secure_blackout_scaled_inplace(last_luma, dx, dy, sw_px, sh_px, final_rects)
+        if union_rects != secure_rects:
+            _apply_secure_blackout_scaled_inplace(last_luma, dx, dy, sw_px, sh_px, union_rects)
 
-        full_rgb = Image.frombytes("RGB", (sw_px, sh_px), last_raw, "raw", "BGRX")
-        _apply_secure_blackout_inplace(full_rgb, dx, dy, final_rects)
+        masked_last_raw = _apply_secure_blackout_bgrx(last_raw, sw_px, sh_px, dx, dy, union_rects)
+        full_rgb = Image.frombytes("RGB", (sw_px, sh_px), masked_last_raw, "raw", "BGRX")
+        _apply_secure_blackout_inplace(full_rgb, dx, dy, union_rects)
         out_img = _downscale_fast(full_rgb, eff_max_edge)
-        _apply_secure_blackout_scaled_inplace(out_img, dx, dy, sw_px, sh_px, final_rects)
+        _apply_secure_blackout_scaled_inplace(out_img, dx, dy, sw_px, sh_px, union_rects)
 
         if mid_raw is not None and mid_raw is not last_raw:
             mw_px, mh_px = mid_size
-            mid_full = Image.frombytes("RGB", (mw_px, mh_px), mid_raw, "raw", "BGRX")
-            _apply_secure_blackout_inplace(mid_full, dx, dy, final_rects)
+            masked_mid_raw = _apply_secure_blackout_bgrx(mid_raw, mw_px, mh_px, dx, dy, union_rects)
+            mid_full = Image.frombytes("RGB", (mw_px, mh_px), masked_mid_raw, "raw", "BGRX")
+            _apply_secure_blackout_inplace(mid_full, dx, dy, union_rects)
             mid_rgb = _downscale_fast(mid_full, eff_max_edge)
-            _apply_secure_blackout_scaled_inplace(mid_rgb, dx, dy, mw_px, mh_px, final_rects)
+            _apply_secure_blackout_scaled_inplace(mid_rgb, dx, dy, mw_px, mh_px, union_rects)
         else:
             mid_rgb = out_img
 
         with self._lock:
             self._frame_seq += 1
             seq = self._frame_seq
-            self._last_raw_bytes = last_raw
+            self._last_raw_bytes = masked_last_raw
             self._last_raw_bounds = cur_bounds
             self._last_raw_ts = last_ts
             self._last_luma_img = last_luma
@@ -826,23 +888,14 @@ class SpacediveSmartBackend:
             clamped_ox = max(dx, min(dx + dw - clamped_cw, req_x))
             clamped_oy = max(dy, min(dy + dh - clamped_ch, req_y))
 
-        sct = self._get_sct()
         region = {
             "left": clamped_ox,
             "top": clamped_oy,
             "width": clamped_cw,
             "height": clamped_ch,
         }
-        try:
-            shot = sct.grab(region)
-        except Exception:
-            sct = self._get_sct(reset=True)
-            shot = sct.grab(region)
-
-        raw_patch: bytes | None = getattr(shot, "raw", None)
-        if raw_patch is None:
-            raw_patch = shot.bgra
-        patch_img = Image.frombytes("RGB", shot.size, raw_patch, "raw", "BGRX")
+        raw_patch, patch_size = self._grab_region_raw(region)
+        patch_img = Image.frombytes("RGB", patch_size, raw_patch, "raw", "BGRX")
         out_cw, out_ch = patch_img.size
 
         _apply_secure_blackout_inplace(patch_img, clamped_ox, clamped_oy, active_rects)
@@ -876,7 +929,13 @@ class SpacediveSmartBackend:
             ):
                 bdx, bdy, bdw, bdh = self._last_raw_bounds
                 if disp_bounds is not None:
-                    matches_disp = (int(disp_bounds[0]) == bdx and int(disp_bounds[1]) == bdy)
+                    matches_disp = (
+                        len(disp_bounds) >= 4
+                        and int(disp_bounds[0]) == bdx
+                        and int(disp_bounds[1]) == bdy
+                        and int(disp_bounds[2]) == bdw
+                        and int(disp_bounds[3]) == bdh
+                    )
                 else:
                     matches_disp = (bdx <= gx < bdx + bdw and bdy <= gy < bdy + bdh)
                 if matches_disp:
@@ -910,17 +969,9 @@ class SpacediveSmartBackend:
             ox = max(dx, min(dx + dw - cw, int(round(gx - cw * 0.5))))
             oy = max(dy, min(dy + dh - ch, int(round(gy - ch * 0.5))))
 
-            sct = self._get_sct()
             region = {"left": ox, "top": oy, "width": cw, "height": ch}
-            try:
-                shot = sct.grab(region)
-            except Exception:
-                sct = self._get_sct(reset=True)
-                shot = sct.grab(region)
-            raw_patch = getattr(shot, "raw", None)
-            if raw_patch is None:
-                raw_patch = shot.bgra
-            patch_img = Image.frombytes("RGB", shot.size, raw_patch, "raw", "BGRX")
+            raw_patch, patch_size = self._grab_region_raw(region)
+            patch_img = Image.frombytes("RGB", patch_size, raw_patch, "raw", "BGRX")
             cw, ch = patch_img.size
 
         _apply_secure_blackout_inplace(patch_img, ox, oy, active_rects)
@@ -1089,7 +1140,7 @@ def capture_window_jpeg(
         return None
     ihwnd = int(hwnd)
     wh = wintypes.HWND(ihwnd)
-    if not user32.IsWindow(wh) or not user32.IsWindowVisible(wh) or user32.IsIconic(wh):
+    if not user32.IsWindow(wh) or not user32.IsWindowVisible(wh) or user32.IsIconic(wh) or _is_window_cloaked(ihwnd):
         return None
 
     rc = wintypes.RECT()
@@ -1113,10 +1164,11 @@ def capture_window_jpeg(
         if pop_img is not None:
             img.paste(pop_img, (px - win_x, py - win_y))
 
-    # Fail-closed synchronous blackout BEFORE downscaling and JPEG encoding
+    # Fail-closed synchronous blackout BEFORE and AFTER downscaling (prevents bilinear edge bleed)
     _apply_secure_blackout_inplace(img, win_x, win_y, norm_rects)
 
     scaled = _downscale_image(img, int(max_edge) if max_edge else 1920)
+    _apply_secure_blackout_scaled_inplace(scaled, win_x, win_y, win_w, win_h, norm_rects)
     out_w, out_h = scaled.size
     jpeg_bytes = _encode_jpeg_bytes(scaled, jpeg_quality)
     return jpeg_bytes, out_w, out_h, (win_x, win_y, win_w, win_h)

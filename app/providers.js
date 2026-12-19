@@ -398,14 +398,33 @@
 
   if (btnToggleGemEye && inpGeminiKey) {
     btnToggleGemEye.addEventListener("click", () => {
-      inpGeminiKey.type = inpGeminiKey.type === "password" ? "text" : "password";
+      const showing = inpGeminiKey.type === "password";
+      inpGeminiKey.type = showing ? "text" : "password";
+      btnToggleGemEye.setAttribute("aria-pressed", showing ? "true" : "false");
     });
   }
   if (btnToggleOaiEye && inpOpenaiKey) {
     btnToggleOaiEye.addEventListener("click", () => {
-      inpOpenaiKey.type = inpOpenaiKey.type === "password" ? "text" : "password";
+      const showing = inpOpenaiKey.type === "password";
+      inpOpenaiKey.type = showing ? "text" : "password";
+      btnToggleOaiEye.setAttribute("aria-pressed", showing ? "true" : "false");
     });
   }
+
+  function bindEnterAction(inputEl, buttonEl) {
+    if (!inputEl || !buttonEl) return;
+    inputEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.isComposing) {
+        e.preventDefault();
+        buttonEl.click();
+      }
+    });
+  }
+  bindEnterAction(inpGeminiKey, btnSaveKeys);
+  bindEnterAction(inpOpenaiKey, btnSaveKeys);
+  bindEnterAction(inpOpenaiBase, btnSaveKeys);
+  bindEnterAction(inpCustomId, btnAddCustom);
+  bindEnterAction(inpCustomName, btnAddCustom);
 
   if (btnSaveKeys) {
     btnSaveKeys.addEventListener("click", async () => {
@@ -421,7 +440,8 @@
         if (inpOpenaiKey) inpOpenaiKey.value = "";
         renderSnapshot(res.data);
         swapButtonLabel(btnSaveKeys, "Saved ✓", 1600);
-        showToast("API keys encrypted in local DPAPI vault");
+        const dpapiOk = Boolean(res.data && res.data.dpapiAvailable);
+        showToast(dpapiOk ? "API keys encrypted in local DPAPI vault" : "API keys saved to local config");
       } else {
         showToast((res && res.error) || "Failed to save keys");
       }

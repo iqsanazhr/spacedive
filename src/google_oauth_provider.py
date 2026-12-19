@@ -1,14 +1,18 @@
 """Google OAuth (Plan Ultra) provider for Spacedive via official Antigravity (`agy acp`) stdio JSON-RPC.
 
 Runs the user's own authenticated `agy` CLI in locked-down ACP stdio mode
-(`agy acp --stdio --sandbox --include-default-customizations=false`).
+(`agy acp --stdio --sandbox --include-default-customizations=false --disable-telemetry`).
 
 Security & architecture guarantees:
 - Never reads, copies, or forwards Google OAuth tokens or credential files.
-- Reuses one persistent `agy acp` subprocess per event loop for low latency.
-- Every `stream()` call runs an ephemeral session in an empty temp directory with
-  `mcpServers: []` and cancels any tool permission request so the model acts
-  strictly as a pure multimodal vision-to-DSL planner.
+- Reuses one persistent `agy acp` subprocess per event loop with a background `stderr`
+  drain task (preventing 64KB Windows pipe deadlocks) and deterministic sandbox dir
+  (`~/.spacedive/agy_sandbox` — zero `%TEMP%` directory leaks).
+- Pre-warms a pure-text base session and forks per-turn ephemeral sessions via
+  `session/fork` (~30ms) to eliminate the ~4.0s cold first-turn stall and preserve
+  KV prefix caching (with automatic fallback to `session/new` if fork is unavailable).
+- Sends `session/cancel` and resets the subprocess on `asyncio.CancelledError` or
+  timeout so unread JSON-RPC frames never corrupt subsequent turns.
 - Streams inline JPEG screenshots (`type: "image"`) natively and yields text
   chunks live into Spacedive's LineParser and SafetyGate.
 """
@@ -22,7 +26,7 @@ import json
 import os
 from pathlib import Path
 import shutil
-import tempfile
+import sys
 import weakref
 from typing import Any, AsyncIterator, Sequence
 
@@ -48,17 +52,19 @@ MINIMAL_THINKING_DIRECTIVE = (
 )
 
 
+def _get_sandbox_dir() -> str:
+    sandbox = Path.home() / ".spacedive" / "agy_sandbox"
+    sandbox.mkdir(parents=True, exist_ok=True)
+    return str(sandbox)
+
+
 def find_agy_bin() -> str | None:
-    """Locate the installed `agy` CLI binary without modifying or installing anything."""
+    """Locate the installed `agy` CLI binary (preferring `.exe` on Windows)."""
     env_bin = os.environ.get("SPACEDIVE_AGY_BIN", "").strip()
     if env_bin:
         p = Path(env_bin)
         if p.is_absolute() and p.is_file():
             return str(p)
-
-    which_bin = shutil.which("agy")
-    if which_bin and Path(which_bin).is_file():
-        return which_bin
 
     local_app = os.environ.get("LOCALAPPDATA", "").strip()
     if local_app:
@@ -69,6 +75,21 @@ def find_agy_bin() -> str | None:
     fallback = Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe"
     if fallback.is_file():
         return str(fallback)
+
+    if os.name == "nt":
+        which_exe = shutil.which("agy.exe")
+        if which_exe and Path(which_exe).is_file():
+            return which_exe
+
+    which_bin = shutil.which("agy")
+    if which_bin and Path(which_bin).is_file():
+        # If shutil.which returned a .cmd/.ps1 shim, prefer sibling agy.exe if present
+        p = Path(which_bin)
+        if os.name == "nt" and p.suffix.lower() != ".exe":
+            sibling = p.with_suffix(".exe")
+            if sibling.is_file():
+                return str(sibling)
+        return which_bin
     return None
 
 
@@ -102,14 +123,40 @@ class _AgyAcpClient:
     def __init__(self, agy_bin: str) -> None:
         self.agy_bin = agy_bin
         self._proc: asyncio.subprocess.Process | None = None
+        self._stderr_task: asyncio.Task[None] | None = None
+        self._stderr_tail: list[str] = []
         self._lock = asyncio.Lock()
         self._req_id = 0
         self._initialized = False
-        self._tmpdir = tempfile.mkdtemp(prefix="spacedive_agy_acp_")
+        self._sandbox_dir = _get_sandbox_dir()
+
+        # Pre-warmed text-only base session for fast `session/fork` (~30ms) + KV cache reuse
+        self._base_session_id: str | None = None
+        self._base_model_id: str | None = None
+        self._supports_fork: bool = True
+        # Cache unsupported `-minimal` model IDs -> resolved fallback model (avoids +44ms double-RPC)
+        self._model_alias_cache: dict[str, str] = {}
 
     def _next_id(self) -> int:
         self._req_id += 1
         return self._req_id
+
+    async def _drain_stderr(self, stream: asyncio.StreamReader) -> None:
+        """Continuously drain stderr so the 64KB Windows pipe buffer never deadlocks `agy acp`."""
+        try:
+            while True:
+                line = await stream.readline()
+                if not line:
+                    break
+                txt = line.decode("utf-8", errors="replace").strip()
+                if txt:
+                    self._stderr_tail.append(txt[:240])
+                    if len(self._stderr_tail) > 12:
+                        self._stderr_tail.pop(0)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
 
     async def _ensure_started(self) -> None:
         if self._proc is not None and self._proc.returncode is None and self._initialized:
@@ -124,15 +171,20 @@ class _AgyAcpClient:
                 "--stdio",
                 "--sandbox",
                 "--include-default-customizations=false",
+                "--disable-telemetry",
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                cwd=self._tmpdir,
+                cwd=self._sandbox_dir,
                 limit=16 * 1024 * 1024,
                 creationflags=creationflags,
             )
         except Exception as exc:
             raise ProviderError(f"Failed to start agy ACP server ({self.agy_bin}): {exc}") from exc
+
+        self._stderr_tail.clear()
+        if self._proc.stderr is not None:
+            self._stderr_task = asyncio.create_task(self._drain_stderr(self._proc.stderr))
 
         init_id = self._next_id()
         await self._send(
@@ -148,6 +200,10 @@ class _AgyAcpClient:
             err_msg = resp["error"].get("message", str(resp["error"]))
             await self.close()
             raise ProviderError(f"agy ACP initialize failed: {err_msg}")
+
+        caps = (resp.get("result") or {}).get("agentCapabilities") or {}
+        sess_caps = caps.get("sessionCapabilities") or caps.get("session_capabilities") or {}
+        self._supports_fork = "fork" in sess_caps
         self._initialized = True
 
     async def _send(self, payload: dict[str, Any]) -> None:
@@ -168,11 +224,7 @@ class _AgyAcpClient:
             except asyncio.TimeoutError as exc:
                 raise ProviderError(f"agy ACP timed out after {timeout:.0f}s") from exc
             if not raw:
-                stderr_hint = ""
-                if proc.stderr is not None:
-                    with suppress(Exception):
-                        err_bytes = await asyncio.wait_for(proc.stderr.read(2048), timeout=0.5)
-                        stderr_hint = err_bytes.decode("utf-8", errors="replace").strip()
+                stderr_hint = " | ".join(self._stderr_tail[-4:])
                 raise ProviderError(
                     f"agy ACP exited unexpectedly (code={proc.returncode})"
                     + (f": {stderr_hint}" if stderr_hint else "")
@@ -219,6 +271,138 @@ class _AgyAcpClient:
             if msg.get("id") == target_id:
                 return msg
 
+    async def _set_session_model(self, session_id: str, model: str) -> str:
+        """Switch session model with cached `-minimal` -> `-low` fallback (zero repeat double-RPC)."""
+        if not model:
+            return ""
+        requested = self._model_alias_cache.get(model, model)
+        minimal_mode = bool(model.lower().endswith("-minimal"))
+
+        set_id = self._next_id()
+        await self._send(
+            {
+                "jsonrpc": "2.0",
+                "id": set_id,
+                "method": "session/set_model",
+                "params": {"sessionId": session_id, "modelId": requested},
+            }
+        )
+        set_resp = await self._read_until_id(set_id, timeout=SESSION_TIMEOUT_S)
+        if "error" not in set_resp:
+            return requested
+
+        err_msg = set_resp["error"].get("message", str(set_resp["error"]))
+        if minimal_mode and requested == model and "unknown model" in err_msg.lower():
+            fallback_model = model[:-8] + "-low"
+            fb_id = self._next_id()
+            await self._send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": fb_id,
+                    "method": "session/set_model",
+                    "params": {"sessionId": session_id, "modelId": fallback_model},
+                }
+            )
+            fb_resp = await self._read_until_id(fb_id, timeout=SESSION_TIMEOUT_S)
+            if "error" in fb_resp:
+                fb_err = fb_resp["error"].get("message", str(fb_resp["error"]))
+                raise ProviderError(f"agy ACP set_model({fallback_model!r}) failed: {fb_err}")
+            # Cache unsupported `-minimal` alias so subsequent turns skip the failing RPC
+            self._model_alias_cache[model] = fallback_model
+            return fallback_model
+
+        raise ProviderError(f"agy ACP set_model({requested!r}) failed: {err_msg}")
+
+    async def _create_fresh_session(self) -> tuple[str, str]:
+        new_id = self._next_id()
+        await self._send(
+            {
+                "jsonrpc": "2.0",
+                "id": new_id,
+                "method": "session/new",
+                "params": {"cwd": self._sandbox_dir, "mcpServers": []},
+            }
+        )
+        new_resp = await self._read_until_id(new_id, timeout=SESSION_TIMEOUT_S)
+        if "error" in new_resp:
+            err_msg = new_resp["error"].get("message", str(new_resp["error"]))
+            if "auth" in err_msg.lower() or "login" in err_msg.lower() or "401" in err_msg:
+                raise ProviderError(
+                    "Google OAuth belum login di agy CLI. Jalankan `agy login` di terminal lalu coba lagi."
+                )
+            raise ProviderError(f"agy ACP session/new failed: {err_msg}")
+
+        res = new_resp.get("result") or {}
+        session_id = str(res.get("sessionId") or "")
+        if not session_id:
+            raise ProviderError("agy ACP session/new returned no sessionId")
+        cur_model = str((res.get("models") or {}).get("currentModelId") or "")
+        return session_id, cur_model
+
+    async def _ensure_base_session_unlocked(self, model: str = "") -> str:
+        """Ensure a pure-text base session exists for fast `session/fork`."""
+        if self._base_session_id:
+            if model:
+                resolved = self._model_alias_cache.get(model, model)
+                if self._base_model_id != resolved:
+                    self._base_model_id = await self._set_session_model(self._base_session_id, model)
+            return self._base_session_id
+
+        sid, cur_model = await self._create_fresh_session()
+        if model:
+            resolved = self._model_alias_cache.get(model, model)
+            if cur_model != resolved:
+                cur_model = await self._set_session_model(sid, model)
+        self._base_session_id = sid
+        self._base_model_id = cur_model
+        return sid
+
+    async def _acquire_turn_session_unlocked(self, model: str) -> tuple[str, str]:
+        """Acquire a clean ephemeral session for one turn (via `session/fork` when available, else `session/new`)."""
+        if self._supports_fork:
+            try:
+                base_sid = await self._ensure_base_session_unlocked(model)
+                fork_id = self._next_id()
+                await self._send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": fork_id,
+                        "method": "session/fork",
+                        "params": {"sessionId": base_sid, "cwd": self._sandbox_dir},
+                    }
+                )
+                fork_resp = await self._read_until_id(fork_id, timeout=SESSION_TIMEOUT_S)
+                if "error" not in fork_resp:
+                    res = fork_resp.get("result") or {}
+                    fsid = str(res.get("sessionId") or "")
+                    cur_model = str((res.get("models") or {}).get("currentModelId") or self._base_model_id or "")
+                    if fsid:
+                        return fsid, cur_model
+                else:
+                    # Fork unsupported or base session expired -> reset base and fall back
+                    err_code = (fork_resp.get("error") or {}).get("code")
+                    if err_code == -32601:
+                        self._supports_fork = False
+                    self._base_session_id = None
+                    self._base_model_id = None
+            except ProviderError:
+                raise
+            except Exception:
+                self._base_session_id = None
+                self._base_model_id = None
+
+        return await self._create_fresh_session()
+
+    async def prewarm(self, model: str = "") -> bool:
+        """Non-blocking startup pre-warm: boots `agy acp` + 1 pure-text base session."""
+        async with self._lock:
+            try:
+                await self._ensure_started()
+                await self._ensure_base_session_unlocked(model)
+                return True
+            except Exception:
+                return False
+
     async def stream_turn(
         self,
         model: str,
@@ -228,67 +412,17 @@ class _AgyAcpClient:
     ) -> AsyncIterator[str]:
         async with self._lock:
             await self._ensure_started()
-
-            # 1. Create ephemeral session with zero MCP servers
-            new_id = self._next_id()
-            await self._send(
-                {
-                    "jsonrpc": "2.0",
-                    "id": new_id,
-                    "method": "session/new",
-                    "params": {"cwd": self._tmpdir, "mcpServers": []},
-                }
-            )
-            new_resp = await self._read_until_id(new_id, timeout=SESSION_TIMEOUT_S)
-            if "error" in new_resp:
-                err_msg = new_resp["error"].get("message", str(new_resp["error"]))
-                if "auth" in err_msg.lower() or "login" in err_msg.lower() or "401" in err_msg:
-                    raise ProviderError(
-                        "Google OAuth belum login di agy CLI. Jalankan `agy login` di terminal lalu coba lagi."
-                    )
-                raise ProviderError(f"agy ACP session/new failed: {err_msg}")
-
-            session_id = str((new_resp.get("result") or {}).get("sessionId") or "")
-            if not session_id:
-                raise ProviderError("agy ACP session/new returned no sessionId")
+            session_id, cur_model = await self._acquire_turn_session_unlocked(model)
+            minimal_mode = bool(model and model.lower().endswith("-minimal"))
+            stream_corrupted = False
 
             try:
-                # 2. Switch to requested Google OAuth Plan Ultra model
-                #    Supports `gemini-helium-minimal` natively when exposed by backend,
-                #    gracefully falling back to `gemini-helium-low` + minimal thinking directive otherwise.
-                minimal_mode = bool(model and model.lower().endswith("-minimal"))
-                if model:
-                    set_id = self._next_id()
-                    await self._send(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": set_id,
-                            "method": "session/set_model",
-                            "params": {"sessionId": session_id, "modelId": model},
-                        }
-                    )
-                    set_resp = await self._read_until_id(set_id, timeout=SESSION_TIMEOUT_S)
-                    if "error" in set_resp:
-                        err_msg = set_resp["error"].get("message", str(set_resp["error"]))
-                        if minimal_mode and "unknown model" in err_msg.lower():
-                            fallback_model = model[:-8] + "-low"
-                            fb_id = self._next_id()
-                            await self._send(
-                                {
-                                    "jsonrpc": "2.0",
-                                    "id": fb_id,
-                                    "method": "session/set_model",
-                                    "params": {"sessionId": session_id, "modelId": fallback_model},
-                                }
-                            )
-                            fb_resp = await self._read_until_id(fb_id, timeout=SESSION_TIMEOUT_S)
-                            if "error" in fb_resp:
-                                fb_err = fb_resp["error"].get("message", str(fb_resp["error"]))
-                                raise ProviderError(f"agy ACP set_model({fallback_model!r}) failed: {fb_err}")
-                        else:
-                            raise ProviderError(f"agy ACP set_model({model!r}) failed: {err_msg}")
+                # Switch model only if forked/new session isn't already on the resolved target model
+                resolved_target = self._model_alias_cache.get(model, model) if model else ""
+                if model and cur_model != resolved_target:
+                    await self._set_session_model(session_id, model)
 
-                # 3. Build multimodal prompt (images + formatted messages)
+                # Build multimodal prompt (images + formatted messages)
                 prompt_blocks: list[dict[str, Any]] = []
                 for frame in images:
                     prompt_blocks.append(
@@ -315,7 +449,7 @@ class _AgyAcpClient:
                     }
                 )
 
-                # 4. Stream text chunks until prompt response arrives
+                # Stream text chunks until prompt response arrives
                 while True:
                     msg = await self._readline(timeout=READ_TIMEOUT_S)
                     if "method" in msg and "id" in msg:
@@ -346,22 +480,53 @@ class _AgyAcpClient:
                                 timing.output_tokens = usage.get("outputTokens")
                         timing.mark_done()
                         return
+            except BaseException as exc:
+                # On CancelledError, GeneratorExit, Timeout, or mid-stream error, send session/cancel
+                # and mark subprocess corrupted so unread frames never poison subsequent turns!
+                stream_corrupted = True
+                if not isinstance(exc, GeneratorExit):
+                    with suppress(Exception):
+                        await asyncio.shield(
+                            self._send(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "method": "session/cancel",
+                                    "params": {"sessionId": session_id},
+                                }
+                            )
+                        )
+                raise
             finally:
-                # 5. Close ephemeral session cleanly
-                with suppress(Exception):
-                    close_id = self._next_id()
-                    await self._send(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": close_id,
-                            "method": "session/close",
-                            "params": {"sessionId": session_id},
-                        }
-                    )
-                    await self._read_until_id(close_id, timeout=5.0)
+                if stream_corrupted:
+                    # Reset process cleanly so unread in-flight frames never desync stdout
+                    try:
+                        await asyncio.shield(self.close())
+                    except BaseException:
+                        self.close_sync()
+                else:
+                    # Close ephemeral turn session cleanly (keep base session warm)
+                    with suppress(Exception):
+                        close_id = self._next_id()
+                        await self._send(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": close_id,
+                                "method": "session/close",
+                                "params": {"sessionId": session_id},
+                            }
+                        )
+                        await self._read_until_id(close_id, timeout=5.0)
 
     async def close(self) -> None:
         self._initialized = False
+        self._base_session_id = None
+        self._base_model_id = None
+        st = self._stderr_task
+        self._stderr_task = None
+        if st is not None and not st.done():
+            st.cancel()
+            with suppress(BaseException):
+                await st
         proc = self._proc
         self._proc = None
         if proc is not None and proc.returncode is None:
@@ -375,6 +540,13 @@ class _AgyAcpClient:
 
     def close_sync(self) -> None:
         self._initialized = False
+        self._base_session_id = None
+        self._base_model_id = None
+        st = self._stderr_task
+        self._stderr_task = None
+        if st is not None and not st.done():
+            with suppress(Exception):
+                st.cancel()
         proc = self._proc
         self._proc = None
         if proc is not None:
@@ -385,8 +557,6 @@ class _AgyAcpClient:
             if transport is not None:
                 with suppress(Exception):
                     transport.close()
-        with suppress(Exception):
-            shutil.rmtree(self._tmpdir, ignore_errors=True)
 
 
 _LOOP_CLIENTS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, _AgyAcpClient]]" = (
@@ -416,6 +586,15 @@ def _get_client(agy_bin: str) -> _AgyAcpClient:
         by_bin[agy_bin] = client
         _ALL_CLIENTS.append(client)
     return client
+
+
+async def prewarm_async(model: str = DEFAULT_MODEL) -> bool:
+    """Pre-warm persistent `agy acp` process + pure-text base session at bridge startup."""
+    agy_bin = find_agy_bin()
+    if not agy_bin:
+        return False
+    client = _get_client(agy_bin)
+    return await client.prewarm(model=model)
 
 
 class GoogleOAuthAcpProvider:

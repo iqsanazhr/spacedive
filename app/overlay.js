@@ -280,8 +280,7 @@
 
   function isVoiceKineticallyActive(nowSec) {
     if (nowSec < demoVoiceUntilSec) return true;
-    if (voiceOpen || voiceChatActive || audioVoiceOpen) return true;
-    if (aliceLevel >= 0.02) return true;
+    if (aliceLevel >= 0.02 || micLevel >= 0.02) return true;
     if (isCaptionCardVisible()) return true;
     return false;
   }
@@ -708,6 +707,9 @@
     if (!confirmState || !activeConfirmId) return;
     if (e.key === "Enter") {
       e.preventDefault();
+      if (!e.isTrusted) return;
+      // Mandatory 500ms settle guard before Approve activates (matches mouse click guard)
+      if (performance.now() - confirmState.shownAtMs < CONFIRM_SETTLE_MS) return;
       const cid = activeConfirmId;
       dismissConfirmPill();
       setBuddyState("dive", "Diving", 0);
@@ -1445,12 +1447,22 @@
             voiceLastActiveSec = nowSec;
             scheduleVoiceCaptionAutoHide(nowSec);
           }
+          if (typeof v.error === "string" && v.error.trim()) {
+            showOsToast({
+              title: v.title || "Voice Error",
+              detail: v.error.trim(),
+              icon: "warning",
+              ttl_s: 3.4,
+            });
+          }
           if (!voiceOpen && !voiceThinking && nowSec >= demoVoiceUntilSec && nowSec >= voiceEndHoldUntilSec) {
             clearVoiceAutoHideTimer();
             lastSeenVoiceSig = "";
             dismissedVoiceSig = "";
             if (aliceCaptionCard) aliceCaptionCard.classList.remove("visible", "is-thinking");
           }
+        } else if (v.ev === "os_toast") {
+          showOsToast(v);
         } else if (v.ev === "you_partial") {
           if (typeof v.text === "string" && v.text.trim()) {
             clearVoiceEndHoldTimer();
@@ -1989,13 +2001,13 @@
     // Top-Center Pelagic Liquid Sphere Canvas (ONLY visible during Voice Mode Alt+V, AGY Voice Mode, or Demo!)
     const isDemoVoice = now < demoVoiceUntilSec;
     const activeVoiceSession = isVoiceKineticallyActive(now);
+    const orbStageVisible = showAliceVoiceOrb && (activeVoiceSession || voiceOpen || voiceChatActive || audioVoiceOpen);
     if (aliceVoiceStage) {
-      const wantVisible = showAliceVoiceOrb && activeVoiceSession;
-      aliceVoiceStage.style.display = wantVisible ? "flex" : "none";
+      aliceVoiceStage.style.display = orbStageVisible ? "flex" : "none";
     }
     if (showAliceVoiceOrb && liquidCtx) {
-      const orbSettling = activeVoiceSession && (Math.abs(lqRadius - 29.0) > 0.12 || Math.abs(lqCy - 54.0) > 0.12 || Math.abs(lqRadiusVel) > 0.08);
-      if (!activeVoiceSession) {
+      const orbSettling = Math.abs(lqRadius - 29.0) > 0.12 || Math.abs(lqCy - 54.0) > 0.12 || Math.abs(lqRadiusVel) > 0.08;
+      if (!activeVoiceSession && !orbStageVisible) {
         if (Math.abs(lqRadius - 29.0) > 0.01 || Math.abs(lqCy - 54.0) > 0.01 || lqRadiusVel !== 0 || lqCyVel !== 0) {
           lqRadius = 29.0;
           lqRadiusVel = 0;
@@ -2322,12 +2334,13 @@
     const orbSettled =
       !showAliceVoiceOrb || (!activeVoiceSession && Math.abs(lqRadius - 29.0) <= 0.15 && Math.abs(lqCy - 54.0) <= 0.15);
     const idleHoverDone = prefersReducedMotion || (now - lastActivityAt) >= IDLE_HOVER_WINDOW_SEC;
+    const hasExpiringInks = inks.some((item) => !item.keep);
 
     if (
       instSpeed < 0.15 &&
       !activeFlight &&
       !activeVoiceSession &&
-      inks.length === 0 &&
+      !hasExpiringInks &&
       !confirmState &&
       !speechState &&
       buddyMode === "idle" &&

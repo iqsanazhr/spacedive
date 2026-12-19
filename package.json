@@ -5,9 +5,16 @@
   "license": "MIT",
   "main": "app/main.js",
   "private": true,
+  "os": [
+    "win32"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
   "scripts": {
     "start": "electron .",
     "demo": "electron . --demo",
+    "build:native": "powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1",
     "test": "node app/selftest.js"
   },
   "dependencies": {

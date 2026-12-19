@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss: http://127.0.0.1:* http://localhost:*; media-src 'self' blob: data:; worker-src 'self' blob:;" />
   <title>Spacedive</title>
   <style>
     @font-face {
@@ -266,7 +267,6 @@
       display: block;
       flex-shrink: 0;
       pointer-events: none;
-      will-change: transform, opacity;
       animation: recBeaconPulse 1.6s cubic-bezier(0.37, 0, 0.63, 1) infinite;
     }
     @keyframes recBeaconPulse {
@@ -632,6 +632,27 @@
       display: -webkit-box;
       -webkit-line-clamp: 2;
       -webkit-box-orient: vertical;
+    }
+    .popover-confirm-held {
+      display: none;
+      padding: 1.5px 6px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 620;
+      background: rgba(239, 68, 68, 0.14);
+      color: #B91C1C;
+      border: 0.5px solid rgba(239, 68, 68, 0.28);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .mac-window.dark-theme .popover-confirm-held {
+      background: rgba(248, 113, 113, 0.18);
+      color: #FCA5A5;
+      border-color: rgba(248, 113, 113, 0.34);
+    }
+    .popover-confirm-held.visible {
+      display: inline-flex;
+      align-items: center;
     }
     .popover-confirm-actions {
       display: inline-flex;
@@ -1400,8 +1421,7 @@
       top: 0;
       bottom: 0;
       left: 0;
-      width: 25%;
-      min-width: 22px;
+      width: 100%;
       border-radius: 999px;
       background: linear-gradient(90deg, #0369A1 0%, #0EA5E9 35%, #38BDF8 65%, #0EA5E9 100%);
       background-size: 220% 100%;
@@ -1409,8 +1429,10 @@
         inset 0 1px 1.5px rgba(255, 255, 255, 0.45),
         inset 0 -1.5px 3px rgba(0, 0, 0, 0.25),
         0 0 12px rgba(56, 189, 248, 0.45);
+      transform-origin: left center;
+      transform: scaleX(0.25);
       transition:
-        width 180ms var(--ease-out),
+        transform 180ms var(--ease-out),
         box-shadow 180ms var(--ease-out);
       overflow: hidden;
       animation: plasmaFlow 4.2s ease-in-out infinite alternate;
@@ -1460,7 +1482,7 @@
 
     /* Sculpted Liquid-Chrome Metallic Bar for Auto / Fixed Mode + Gleam Sweep */
     .thinking-plasma-fill[data-tier="auto"] {
-      width: 100% !important;
+      transform: scaleX(1) !important;
       background:
         linear-gradient(122deg, rgba(255,255,255,0.92) 0%, rgba(203,213,225,0.45) 14%, rgba(30,41,59,0.55) 26%, rgba(248,250,252,0.95) 39%, rgba(100,116,139,0.52) 52%, rgba(241,245,249,0.94) 68%, rgba(51,65,85,0.50) 80%, rgba(255,255,255,0.90) 93%, rgba(71,85,105,0.68) 100%),
         linear-gradient(180deg, #F8FAFC 0%, #CBD5E1 42%, #475569 52%, #94A3B8 82%, #E2E8F0 100%);
@@ -1596,6 +1618,7 @@
     /* Glowing White Pearl Orb Thumb + Breathing Halo + Tier-Switch Ripple */
     .thinking-orb-thumb {
       --orb-glow: rgba(59, 130, 246, 0.72);
+      --orb-x: 11px;
       position: absolute;
       top: 50%;
       left: 0;
@@ -1607,12 +1630,11 @@
         0 0 10px rgba(255, 255, 255, 0.95),
         0 0 18px var(--orb-glow),
         0 1px 3px rgba(15, 23, 42, 0.35);
-      transform: translate(-9px, -50%);
+      transform: translate3d(calc(var(--orb-x) - 9px), -50%, 0);
       pointer-events: none;
       z-index: 4;
       transition:
-        left 180ms var(--ease-out),
-        transform 140ms var(--ease-out),
+        transform 180ms var(--ease-out),
         opacity 140ms var(--ease-out),
         box-shadow 180ms var(--ease-out);
       animation: orbBreathe 2.4s ease-in-out infinite alternate;
@@ -1662,7 +1684,7 @@
       animation-play-state: paused;
     }
     .thinking-slider-shell:active:not(.is-auto) .thinking-orb-thumb {
-      transform: translate(-9px, -50%) scale(1.09);
+      transform: translate3d(calc(var(--orb-x) - 9px), -50%, 0) scale(1.09);
     }
 
     /* Clickable Step Labels Underneath the Plasma Tube */
@@ -1836,9 +1858,33 @@
       position: relative;
       z-index: 4;
       display: grid;
-      grid-template-columns: 1fr 1fr 1fr;
+      grid-template-columns: 1.2fr 0.9fr 1fr 0.85fr;
       gap: 5px;
       padding-top: 0;
+    }
+    .drawer-pill-providers {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4.5px;
+      padding: 0 7px;
+      color: var(--apple-blue);
+      background: rgba(0, 113, 227, 0.09);
+      border-color: rgba(0, 113, 227, 0.22);
+      font-weight: 590;
+    }
+    body.dark-drawer .drawer-pill-providers {
+      color: #60A5FA;
+      background: rgba(96, 165, 250, 0.14);
+      border-color: rgba(96, 165, 250, 0.26);
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .drawer-pill-providers:hover {
+        background: rgba(0, 113, 227, 0.16);
+      }
+      body.dark-drawer .drawer-pill-providers:hover {
+        background: rgba(96, 165, 250, 0.22);
+      }
     }
     .drawer-pill-btn {
       height: 26px;
@@ -1901,7 +1947,6 @@
       height: 7px;
       border-radius: 1.7px;
       background: currentColor;
-      will-change: transform, opacity;
       animation: recBeaconPulse 1.6s cubic-bezier(0.37, 0, 0.63, 1) infinite;
     }
     .drawer-pill-danger {
@@ -2087,6 +2132,7 @@
         <div class="popover-confirm-bar" id="popoverConfirmBar" role="alertdialog" aria-labelledby="popoverConfirmSummary">
           <div class="popover-confirm-left">
             <span class="popover-confirm-sec tnum" id="popoverConfirmSec">45s</span>
+            <span class="popover-confirm-held" id="popoverConfirmHeld"></span>
             <span class="popover-confirm-summary" id="popoverConfirmSummary">Confirm action</span>
           </div>
           <div class="popover-confirm-actions">
@@ -2340,6 +2386,13 @@
 
     <div class="drawer-footer-sep"></div>
     <div class="drawer-actions">
+      <button class="drawer-pill-btn drawer-pill-providers" id="miProviders" title="Manage Providers, Google Ultra OAuth &amp; API Keys" type="button">
+        <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M9.6 2.5a3.9 3.9 0 0 0-3.7 5.1L2.2 11.3V13.8h2.5l1.1-1.1v-1.2h1.2l1.4-1.4A3.9 3.9 0 1 0 9.6 2.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+          <circle cx="10.4" cy="5.6" r="0.95" fill="currentColor"/>
+        </svg>
+        <span>Providers</span>
+      </button>
       <button class="drawer-pill-btn" id="miShowcase" type="button">▶ Demo</button>
       <button class="drawer-pill-btn drawer-pill-record" id="miRecord" aria-pressed="false" title="Record Screen with Spacedive Overlay (Ctrl+Shift+R)" type="button">
         <span class="rec-indicator-dot" id="miRecordGlyph" aria-hidden="true"></span>
